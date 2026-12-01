@@ -5,8 +5,12 @@
 #          https://www.geeksforgeeks.org/python/how-to-convert-images-to-numpy-array/,
 #          https://docs.pytorch.org/docs/2.15/nn.html,
 #          https://docs.pytorch.org/tutorials/beginner/blitz/cifar10_tutorial.html
+#          https://purl.stanford.edu/wv398fc4383
 
 from pathlib import Path
+import json
+import random
+import argparse
 
 import numpy as np
 import torch
@@ -51,6 +55,46 @@ def load_dataset(
     return x, y
 
 
+def load_speedplus(
+    split="train",
+    num_images=5000,
+    data_dir="speedplusv2",
+    image_size=(120, 192),
+):
+    """Load a random subset of SPEED+ synthetic images and poses, shaped like load_dataset."""
+    folder = Path(data_dir) / "synthetic"
+    with open(folder / f"{split}.json") as f:
+        entries = json.load(
+            f
+        )  # list of {"filename", "r_Vo2To_vbs_true", "q_vbs2tango_true"}
+
+    random.Random(0).shuffle(
+        entries
+    )  # poses are independent, so a random subset is fine
+    entries = entries[:num_images]
+
+    x = torch.cat(
+        [
+            load_image(folder / "images" / e["filename"], image_size).half()
+            for e in entries
+        ]
+    )
+    y = torch.tensor(
+        [e["r_Vo2To_vbs_true"] + e["q_vbs2tango_true"] for e in entries],
+        dtype=torch.float32,
+    )  # [x, y, z, qw, qx, qy, qz]
+    return x, y
+
+
+def evaluate(x, y, model_path=MODEL_PATH):
+    """Return the mean position error (m) and rotation error (deg) of a saved model."""
+    model, saved = load_saved_model(model_path)
+    guess = predict_poses(model, x, saved["pos_mean"], saved["pos_std"])
+    return position_error_m(guess, y).mean().item(), rotation_error_deg(
+        guess, y
+    ).mean().item()
+
+
 def split_fold(x, y, fold, k=20):
     """Hold out block number fold of k consecutive blocks and return x_train, y_train, x_val, y_val."""
     n = len(x)
@@ -65,35 +109,43 @@ def split_fold(x, y, fold, k=20):
     return x_train, y_train, x_val, y_val
 
 
-def build_model(
-    num_filters=16,
-    filter_growth=2,
-    num_blocks=3,
-    kernel_size=3,
-    pool_size=(4, 6),
-    activation_func=nn.ReLU,
-):
-    """Build a CNN that maps one grayscale image to a pose (x, y, z, qw, qx, qy, qz)."""
-    layers = []
-    in_channels = 1
-    out_channels = num_filters
+class PoseCNN(nn.Module):
+    """A CNN that maps one grayscale image to a pose (x, y, z, qw, qx, qy, qz)."""
 
-    for _ in range(num_blocks):
-        layers.append(nn.Conv2d(in_channels, out_channels, kernel_size, padding=1))
-        layers.append(activation_func())
-        layers.append(nn.MaxPool2d(2))  # halve height and width
-        in_channels = out_channels
-        out_channels = out_channels * filter_growth
+    def __init__(
+        self,
+        num_filters=16,
+        filter_growth=2,
+        num_blocks=3,
+        kernel_size=3,
+        pool_size=(4, 6),
+        activation_func=nn.ReLU,
+    ):
+        super().__init__()
+        layers = []
+        in_channels = 1
+        out_channels = num_filters
 
-    layers.append(
-        nn.AdaptiveAvgPool2d(pool_size)
-    )  # average each feature map down to a pool size grid
-    layers.append(nn.Flatten())  # flatten for the linear layer
-    layers.append(
-        nn.Linear(in_channels * pool_size[0] * pool_size[1], POSE_DIMS)
-    )  # calculate pose
+        for _ in range(num_blocks):
+            layers.append(nn.Conv2d(in_channels, out_channels, kernel_size, padding=1))
+            layers.append(activation_func())
+            layers.append(nn.MaxPool2d(2))  # halve height and width
+            in_channels = out_channels
+            out_channels = out_channels * filter_growth
 
-    return nn.Sequential(*layers)
+        layers.append(
+            nn.AdaptiveAvgPool2d(pool_size)
+        )  # average each feature map down to a pool size grid
+        layers.append(nn.Flatten())  # flatten for the linear layer
+        layers.append(
+            nn.Linear(in_channels * pool_size[0] * pool_size[1], POSE_DIMS)
+        )  # calculate pose
+
+        self.layers = nn.Sequential(*layers)
+
+    def forward(self, x):
+        """Run a batch of images through the layers and return a batch of poses."""
+        return self.layers(x)
 
 
 def position_loss(guess_pose, true_pose, loss_func=F.mse_loss):
@@ -143,6 +195,7 @@ def train_model(
     for epoch in range(epochs):
         total_loss = 0.0
         for images, true_poses in train_loader:
+            images = images.float()  # images may be stored as half to save memory
             prediction = model(images)  # forward pass
             loss = total_pose_loss(
                 prediction, true_poses, rotation_weight=rotation_weight
@@ -175,7 +228,7 @@ def train_and_save(
     y_scaled[:, :3] = (y[:, :3] - pos_mean) / pos_std
 
     torch.manual_seed(seed)
-    model = build_model(pool_size=pool_size, num_blocks=num_blocks)
+    model = PoseCNN(pool_size=pool_size, num_blocks=num_blocks)
     train_model(
         model,
         x,
@@ -224,7 +277,7 @@ def predict_poses(model, images, pos_mean, pos_std, batch_size=16):
         guesses = []
         for start in range(0, images.size(0), batch_size):
             batch = images[start : start + batch_size]  # next batch_size images
-            guesses.append(model(batch))
+            guesses.append(model(batch.float()))
         guess = torch.cat(guesses)
 
         position = guess[:, :3] * pos_std + pos_mean  # undo the standardizing
@@ -261,7 +314,7 @@ def run_fold(
     y_train_scaled[:, :3] = (y_train[:, :3] - pos_mean) / pos_std
 
     torch.manual_seed(seed)
-    model = build_model(
+    model = PoseCNN(
         pool_size=pool_size, num_blocks=num_blocks
     )  # fresh model every fold
     train_model(
@@ -306,7 +359,7 @@ def cross_validate(x1, y1, x2, y2, k=20, **fold_settings):
 def load_saved_model(model_path):
     """Return the trained model, plus the saved image size and position mean and standard deviation."""
     saved = torch.load(model_path, weights_only=True)
-    model = build_model(**saved["model_settings"])
+    model = PoseCNN(**saved["model_settings"])
     model.load_state_dict(saved["weights"])
     model.eval()
     return model, saved
@@ -330,10 +383,12 @@ def estimate_pose(image_path, model_path=MODEL_PATH):
 
 
 if __name__ == "__main__":
-    x1, y1 = load_dataset(trajectory="roe1")
-    x2, y2 = load_dataset(trajectory="roe2")
+    x, y = load_speedplus("train", num_images=None)  # all 47,966 images
+    x_val, y_val = load_speedplus("validation", num_images=1000)
+    train_and_save(x, y, epochs=25, learning_rate=0.001)  # saves pose_model.pt
 
-    # cross_validate(x1, y1, x2, y2) # measure the model (20 folds)
-    train_and_save(
-        torch.cat([x1, x2]), torch.cat([y1, y2])
-    )  # train and save the final model
+    print("SPEED+ validation:", evaluate(x_val, y_val))
+    for trajectory in ("roe1", "roe2"):  # SHIRT is test only
+        for domain in ("synthetic", "lightbox"):
+            x_t, y_t = load_dataset(trajectory=trajectory, domain=domain)
+            print("SHIRT", trajectory, domain, evaluate(x_t, y_t))

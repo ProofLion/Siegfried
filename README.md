@@ -45,8 +45,22 @@ Each run creates a folder under `outputs/` containing:
 
 Forecasts are compared with holding the last observed position fixed, using
 common successful windows. Failed cases remain in the CSV; `N/A` means unavailable.
-The checkpoint's training split is unrecorded, so CNN results are development
-diagnostics. GDF orientation is unfinished, and numerical failures are recorded.
+
+`pose_model.pt` was trained only on SPEED+ synthetic images and never saw SHIRT, so in our own check (every 10th frame of each trajectory), CNN results on SHIRT are test results. Mean position error is 0.56 m (ROE1 synthetic), 0.28 m (ROE1 lightbox), 1.03 m (ROE2 synthetic), and 1.93 m (ROE2 lightbox), compared with 1.51 m (ROE1) and 1.34 m (ROE2) for always predicting the average SPEED+ position. Rotation error is 98° to 132°, close to chance, so the GDF and `combined` runs inherit these errors. GDF orientation is unfinished, and numerical failures are recorded.
+
+## CNN pose estimator
+
+`pose_estimator.py` holds the CNN (`PoseCNN`: three convolution blocks and a linear layer) and its training code. `estimate_pose(image_path)` returns `[x, y, z, qw, qx, qy, qz]` using the weights in `pose_model.pt`. Images are converted to grayscale, resized to 120x192, and scaled to 0 to 1.
+
+`pose_model.pt` is trained on the SPEED+ synthetic training set (47,966 images, 25 epochs) and tested on SHIRT, which it never sees during training.
+
+To retrain it, download SPEED+ (https://purl.stanford.edu/wv398fc4383) into `speedplusv2/`. The dataset is not in the repo and is gitignored. Then run:
+
+```powershell
+uv run python pose_estimator.py
+```
+
+This takes several hours on a CPU. It saves `pose_model.pt`, then prints errors on 1,000 SPEED+ validation images and on SHIRT ROE1 and ROE2 (synthetic and lightbox).
 
 ## Files and tests
 
