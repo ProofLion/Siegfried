@@ -34,17 +34,56 @@ frames are 5 seconds apart. Direct mode jumps to a target; recursive mode feeds
 one-step predictions back into the history. Stride spaces windows while each
 history keeps consecutive frames. `--start-index` is the first history's start.
 
+CNN inference accepts `--device auto|cpu|cuda` (default `auto`) and
+`--batch-size N` (default 32). `auto` selects CUDA only when the installed
+PyTorch build supports it; otherwise it reports and uses CPU. Explicit
+`--device cuda` fails clearly if CUDA is unavailable. GPU acceleration applies
+to CNN inference only; GDF remains NumPy/CPU. `uv sync --locked` installs the
+project's locked PyTorch build. To use an NVIDIA GPU, install a CUDA-enabled
+PyTorch build compatible with your driver by following the
+[official PyTorch installation selector](https://pytorch.org/get-started/locally/)
+into the project's `.venv` after syncing. Since `uv run` normally reconciles
+the environment to `uv.lock`, use `--no-sync` after installing the CUDA build.
+Verify it with:
+
+```powershell
+uv run --no-sync python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+uv run --no-sync python main.py --run compare --device cuda
+```
+
+The current development environment uses CPU-only PyTorch, so `auto` selects
+CPU until that environment is replaced with a CUDA-enabled build. This device
+option accelerates inference from `main.py`; the separate CNN training code is
+unchanged and remains CPU-based in this project scope.
+
 ## Results
 
 Each run creates a folder under `outputs/` containing:
 
 - `summary.csv`: mean/median position error, mean rotation error, and sample counts.
+- `comparisons.csv`: paired forecast win/tie rates and mean error deltas for each
+  horizon, using common successful targets.
 - `predictions.csv`: individual predictions, true values, errors, and failures.
 - `run.json`: experiment settings.
+- `technical.json`: analytical complexity estimates, selected device, run timings,
+  CPU utilization, and supported memory/GPU telemetry.
 - PNG figures: CNN errors, forecast errors by horizon, and an example x/y/z forecast.
 
 Forecasts are compared with holding the last observed position fixed, using
 common successful windows. Failed cases remain in the CSV; `N/A` means unavailable.
+`comparisons.csv` reports the percentage of matched targets each method wins,
+ties, or loses, as well as mean-error change relative to the second method.
+CNN pose-estimation errors and future-forecast errors are different tasks and
+are intentionally not combined into a single winner statistic.
+
+`technical.json` Big-O entries are analytical estimates from the selected
+algorithms and their inputs, not values inferred from a single run. Runtime
+measurements are specific to the machine and run. Process CPU utilization is
+normalized by logical CPU capacity. NVIDIA telemetry, when available, is sampled
+for the whole GPU and is not attributable to this process; CPU wattage and
+portable process-memory readings are not estimated and are marked unavailable.
+`timings` separates CNN image inference from forecast-method work; for an
+end-to-end CNN/GDF cost, consider both fields along with the overall elapsed time.
 
 `pose_model.pt` was trained only on SPEED+ synthetic images and never saw SHIRT, so in our own check (every 10th frame of each trajectory), CNN results on SHIRT are test results. Mean position error is 0.56 m (ROE1 synthetic), 0.28 m (ROE1 lightbox), 1.03 m (ROE2 synthetic), and 1.93 m (ROE2 lightbox), compared with 1.51 m (ROE1) and 1.34 m (ROE2) for always predicting the average SPEED+ position. Rotation error is 98° to 132°, close to chance, so the GDF and `combined` runs inherit these errors. GDF orientation is unfinished, and numerical failures are recorded.
 
