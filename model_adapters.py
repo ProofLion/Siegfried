@@ -9,6 +9,25 @@ from grey_dynamic_filter import GDF
 from models.gm_mn import GM_MN
 
 
+def resolve_device(device):
+    """Resolve auto/cpu/cuda without importing torch for GDF-only runs."""
+    if device not in ("auto", "cpu", "cuda"):
+        raise ValueError("device must be auto, cpu, or cuda.")
+    try:
+        import torch
+    except ImportError as error:
+        raise RuntimeError("CNN dependencies are unavailable. Run 'uv sync --locked'.") from error
+
+    if device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA was requested, but this PyTorch installation cannot access CUDA. "
+            "Install a CUDA-enabled PyTorch build or use --device cpu."
+        )
+    if device == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device)
+
+
 def predict_gdf(history, steps_ahead, dt_seconds):
     """Forecast x/y/z with three independent scalar GDFs, using frame steps."""
     history = np.asarray(history, dtype=float)
@@ -33,17 +52,75 @@ def predict_gdf(history, steps_ahead, dt_seconds):
     return position
 
 
-def make_cnn_estimator(checkpoint):
-    """Use the existing inference function; importing GDF does not require torch."""
+class CNNBatchEstimator:
+    """Run the existing CNN on batches without changing its model implementation."""
+
+    def __init__(self, checkpoint, device):
+        import torch
+        import torch.nn.functional as functional
+        from pose_estimator import load_image, load_saved_model
+
+        model, saved = load_saved_model(checkpoint)
+        self.torch = torch
+        self.functional = functional
+        self.load_image = load_image
+        self.device = device
+        self.model = model.to(device).eval()
+        self.device_name = (
+            torch.cuda.get_device_name(device) if device.type == "cuda" else None
+        )
+        self.image_size = saved["image_size"]
+        self.pos_mean = saved["pos_mean"].to(device)
+        self.pos_std = saved["pos_std"].to(device)
+
+    def synchronize(self):
+        if self.device.type == "cuda":
+            self.torch.cuda.synchronize(self.device)
+
+    def reset_peak_memory_stats(self):
+        if self.device.type == "cuda":
+            self.torch.cuda.reset_peak_memory_stats(self.device)
+
+    def memory_usage(self):
+        if self.device.type != "cuda":
+            return {"status": "not_applicable", "reason": "CNN inference used the CPU."}
+        return {
+            "status": "available",
+            "peak_allocated_bytes": self.torch.cuda.max_memory_allocated(self.device),
+            "peak_reserved_bytes": self.torch.cuda.max_memory_reserved(self.device),
+        }
+
+    def predict_many(self, image_paths):
+        if not image_paths:
+            return np.empty((0, 7), dtype=np.float64)
+
+        images = self.torch.cat(
+            [self.load_image(path, self.image_size) for path in image_paths]
+        ).to(self.device)
+        with self.torch.inference_mode():
+            guesses = self.model(images.float())
+            positions = guesses[:, :3] * self.pos_std + self.pos_mean
+            quaternions = self.functional.normalize(guesses[:, 3:], dim=1)
+            quaternions = self.torch.where(
+                quaternions[:, :1] < 0, -quaternions, quaternions
+            )
+            poses = self.torch.cat((positions, quaternions), dim=1)
+        return poses.cpu().numpy().astype(np.float64, copy=False)
+
+    def __call__(self, image_path):
+        return self.predict_many([image_path])[0]
+
+
+def make_cnn_estimator(checkpoint, device="auto"):
+    """Load the existing CNN through a device-aware batch inference adapter."""
     checkpoint = Path(checkpoint).resolve()
     if not checkpoint.is_file():
         raise FileNotFoundError(f"CNN checkpoint not found: {checkpoint}")
     try:
-        from pose_estimator import estimate_pose
+        selected_device = resolve_device(device)
+        estimator = CNNBatchEstimator(checkpoint, selected_device)
     except ImportError as error:
         raise RuntimeError("CNN dependencies are unavailable. Run 'uv sync --locked'.") from error
 
-    def estimate(image_path):
-        return estimate_pose(image_path, model_path=checkpoint)
-
-    return estimate
+    estimator.checkpoint = checkpoint
+    return estimator
