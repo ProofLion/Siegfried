@@ -3,6 +3,8 @@
 import csv
 import json
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 
 import numpy as np
 from PIL import Image
@@ -11,7 +13,8 @@ import pytest
 from evaluation import evaluate, position_error_m, rotation_error_deg, select_origins
 import main
 import model_adapters
-from results import save_results, summarize
+from results import compare_forecasts, save_results, summarize
+from technical_report import NvidiaSmiSampler, complexity_estimates
 
 
 @pytest.fixture
@@ -196,3 +199,143 @@ def test_all_failed_comparisons_export_na_and_empty_figures(frames, settings):
     assert all(row["mean_position_error_m"] is None for row in summary)
     assert (folder / "forecast_errors.png").is_file()
     assert (folder / "forecast_example.png").is_file()
+
+
+def test_auto_batches_unique_cnn_images_and_records_timing(frames, settings):
+    class BatchCNN:
+        def __init__(self):
+            self.batches = []
+
+        def predict_many(self, paths):
+            self.batches.append([path for path in paths])
+            return np.array([fake_cnn(path) for path in paths])
+
+        def synchronize(self):
+            pass
+
+    settings["batch_size"] = 2
+    estimator = BatchCNN()
+    timings = {}
+    rows = evaluate(frames, 5, settings, gdf_predict=moving_gdf,
+                    cnn_estimate=estimator, timings=timings)
+    assert [len(batch) for batch in estimator.batches] == [2, 2, 1]
+    assert [path.stem for batch in estimator.batches for path in batch] == [
+        "frame0", "frame1", "frame2", "frame3", "frame4"
+    ]
+    assert timings["cnn_images_requested"] == 5
+    assert timings["cnn_inference_seconds"] >= 0
+    assert all(row["status"] == "ok" for row in rows)
+
+
+def test_failed_cnn_batch_is_reported_and_retried_per_image(frames, settings):
+    class BatchCNN:
+        def predict_many(self, paths):
+            raise RuntimeError("batch unavailable")
+
+        def __call__(self, path):
+            return fake_cnn(path)
+
+        def synchronize(self):
+            pass
+
+    messages = []
+    timings = {}
+    rows = evaluate(frames, 5, settings, gdf_predict=moving_gdf,
+                    cnn_estimate=BatchCNN(), progress=messages.append, timings=timings)
+    assert timings["cnn_batch_fallbacks"] == 1
+    assert timings["cnn_batch_fallback_errors"] == ["RuntimeError: batch unavailable"]
+    assert any("retrying images individually" in message for message in messages)
+    assert all(row["status"] == "ok" for row in rows)
+
+
+def test_cnn_batch_adapter_uses_existing_model_on_selected_device(tmp_path, monkeypatch):
+    import torch
+
+    class TinyModel(torch.nn.Module):
+        def forward(self, images):
+            pose = torch.tensor([1, 2, 3, 1, 0, 0, 0], dtype=torch.float32)
+            return pose.unsqueeze(0).repeat(len(images), 1)
+
+    def load_image(path, image_size):
+        assert image_size == (2, 2)
+        return torch.ones((1, 1, 2, 2))
+
+    saved = {
+        "image_size": (2, 2),
+        "pos_mean": torch.zeros(3),
+        "pos_std": torch.ones(3),
+    }
+    monkeypatch.setitem(
+        sys.modules, "pose_estimator",
+        SimpleNamespace(load_image=load_image, load_saved_model=lambda path: (TinyModel(), saved)),
+    )
+    monkeypatch.setattr(model_adapters, "resolve_device", lambda requested: torch.device("cpu"))
+    checkpoint = tmp_path / "pose_model.pt"
+    checkpoint.touch()
+    estimator = model_adapters.make_cnn_estimator(checkpoint, "cpu")
+
+    poses = estimator.predict_many(["one.png", "two.png"])
+    np.testing.assert_allclose(poses, [[1, 2, 3, 1, 0, 0, 0]] * 2)
+    np.testing.assert_allclose(estimator("one.png"), [1, 2, 3, 1, 0, 0, 0])
+    assert estimator.device.type == "cpu"
+    assert estimator.memory_usage()["status"] == "not_applicable"
+
+
+def test_device_resolution_has_explicit_cuda_failure(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert model_adapters.resolve_device("auto").type == "cpu"
+    with pytest.raises(RuntimeError, match="CUDA was requested"):
+        model_adapters.resolve_device("cuda")
+    with pytest.raises(ValueError, match="device must be"):
+        model_adapters.resolve_device("tpu")
+
+
+def test_gpu_power_sampler_marks_unsupported_telemetry_unavailable():
+    sampler = NvidiaSmiSampler(enabled=True)
+    sampler.executable = None
+    sampler.start()
+
+    report = sampler.stop()
+    assert report["status"] == "unavailable"
+    assert "nvidia-smi is not available" in report["reason"]
+
+
+def test_paired_comparisons_count_wins_ties_and_relative_error():
+    rows = []
+    for origin, error_a, error_b in ((0, 1.0, 3.0), (1, 1.0, 1.0), (2, 2.5, 2.0)):
+        for method, error in (("cnn_gdf", error_a), ("gdf", error_b)):
+            rows.append({
+                "task": "forecast", "mode": "direct", "horizon_frames": 5,
+                "origin_index": origin, "target_index": origin + 5, "method": method,
+                "comparison_included": True, "position_error_m": error,
+            })
+
+    comparison = compare_forecasts(rows)[0]
+    assert comparison["matched_cases"] == 3
+    assert comparison["a_wins"] == 1
+    assert comparison["b_wins"] == 1
+    assert comparison["ties"] == 1
+    assert comparison["a_win_percent"] == pytest.approx(100 / 3)
+    assert comparison["a_error_change_vs_b_percent"] == pytest.approx(-25)
+
+
+def test_exports_include_pairwise_csv_and_technical_report(frames, settings):
+    timings = {}
+    rows = evaluate(frames, 5, settings, gdf_predict=moving_gdf,
+                    cnn_estimate=fake_cnn, timings=timings)
+    folder, _ = save_results(rows, settings, 5, timings=timings)
+
+    comparisons = list(csv.DictReader((folder / "comparisons.csv").open()))
+    assert comparisons
+    assert comparisons[0]["matched_cases"] == "3"
+    report = json.loads((folder / "technical.json").read_text())
+    assert report["report_type"] == "technical_run_diagnostics"
+    assert report["complexity_estimates"]["cnn_inference"]["inputs"]["U_unique_images"] == 5
+    assert report["gpu_telemetry"]["status"] == "not_sampled"
+    assert report["power"]["cpu_watts"]["status"] == "unavailable"
+    assert report["power"]["gpu"]["status"] == "not_sampled"
+    assert report["memory"]["gpu"]["status"] == "unavailable"
+    assert report["timings"]["wall_elapsed_seconds_before_technical_json_write"] >= 0
+    assert complexity_estimates(settings, 5)["gdf_forecasts"]["complexity"].startswith("O(")
