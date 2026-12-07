@@ -6,8 +6,11 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import tempfile
+import time
 
 import numpy as np
+
+from technical_report import build_technical_report
 
 METHOD_LABELS = {
     "cnn": "CNN",
@@ -41,7 +44,62 @@ def summarize(rows):
     return summary
 
 
-def print_summary(summary):
+def compare_forecasts(rows):
+    """Compare methods only on common successful windows for each target."""
+    cases = defaultdict(dict)
+    for row in rows:
+        if row["task"] != "forecast" or not row["comparison_included"]:
+            continue
+        key = (row["mode"], row["horizon_frames"], row["origin_index"], row["target_index"])
+        cases[key][row["method"]] = row["position_error_m"]
+
+    paired = defaultdict(lambda: {"a_errors": [], "b_errors": [], "a_wins": 0, "b_wins": 0, "ties": 0})
+    for (mode, horizon, _, _), methods in cases.items():
+        names = sorted(methods)
+        for index, method_a in enumerate(names):
+            for method_b in names[index + 1:]:
+                values = paired[(mode, horizon, method_a, method_b)]
+                error_a, error_b = methods[method_a], methods[method_b]
+                values["a_errors"].append(error_a)
+                values["b_errors"].append(error_b)
+                tolerance = 1e-12 + 1e-9 * max(abs(error_a), abs(error_b))
+                if error_a < error_b - tolerance:
+                    values["a_wins"] += 1
+                elif error_b < error_a - tolerance:
+                    values["b_wins"] += 1
+                else:
+                    values["ties"] += 1
+
+    comparisons = []
+    for (mode, horizon, method_a, method_b), values in sorted(paired.items()):
+        count = len(values["a_errors"])
+        mean_a = float(np.mean(values["a_errors"]))
+        mean_b = float(np.mean(values["b_errors"]))
+        comparisons.append({
+            "mode": mode,
+            "horizon_frames": horizon,
+            "method_a": method_a,
+            "method_b": method_b,
+            "matched_cases": count,
+            "a_wins": values["a_wins"],
+            "b_wins": values["b_wins"],
+            "ties": values["ties"],
+            "a_win_percent": 100 * values["a_wins"] / count,
+            "b_win_percent": 100 * values["b_wins"] / count,
+            "tie_percent": 100 * values["ties"] / count,
+            "a_mean_error_m": mean_a,
+            "b_mean_error_m": mean_b,
+            "a_median_error_m": float(np.median(values["a_errors"])),
+            "b_median_error_m": float(np.median(values["b_errors"])),
+            "mean_error_delta_a_minus_b_m": mean_a - mean_b,
+            "a_error_change_vs_b_percent": (
+                100 * (mean_a - mean_b) / mean_b if mean_b != 0 else None
+            ),
+        })
+    return comparisons
+
+
+def print_summary(summary, comparisons=None):
     def number(value):
         return "N/A" if value is None else f"{value:.4f}"
 
@@ -62,11 +120,23 @@ def print_summary(summary):
     print("\nUsed = common successful cases; OK = individual successes; Tried = attempts.")
     if any(row["task"] == "forecast" for row in summary):
         print("Forecast orientation: not implemented. N/A means unavailable, not zero error.")
+    if comparisons:
+        print("\nPaired forecast comparisons (lower position error wins; same successful targets)")
+        print(f"{'H(fr)':<7} {'Method A':<21} {'Method B':<21} "
+              f"{'A win %':>8} {'B win %':>8} {'Tie %':>7} {'A-B %':>9} {'N':>5}")
+        for row in comparisons:
+            label_a, label_b = METHOD_LABELS[row["method_a"]], METHOD_LABELS[row["method_b"]]
+            change = row["a_error_change_vs_b_percent"]
+            change_text = "N/A" if change is None else f"{change:+.1f}%"
+            print(f"{row['horizon_frames']:<7} {label_a:<21} {label_b:<21} "
+                  f"{row['a_win_percent']:>7.1f}% {row['b_win_percent']:>7.1f}% "
+                  f"{row['tie_percent']:>6.1f}% {change_text:>9} {row['matched_cases']:>5}")
+        print("A-B % = method A's mean error change relative to method B; negative favors A.")
 
 
-def write_csv(path, rows):
+def write_csv(path, rows, fieldnames=None):
     with path.open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(file, fieldnames=fieldnames or list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
 
@@ -138,15 +208,35 @@ def save_figures(folder, rows, summary, dt_seconds, settings):
     plt.close(fig)
 
 
-def save_results(rows, settings, dt_seconds):
+def save_results(rows, settings, dt_seconds, timings=None, device="not_used",
+                 device_name=None, telemetry=None, cnn_memory=None, torch_info=None,
+                 run_started=None, process_started=None):
     """Create a unique run directory so earlier experiments are never overwritten."""
+    output_started = time.perf_counter()
+    run_started = output_started if run_started is None else run_started
+    process_started = time.process_time() if process_started is None else process_started
+    timings = {} if timings is None else timings
+    telemetry = {"status": "not_sampled", "reason": "No GPU telemetry sampler was provided."} \
+        if telemetry is None else telemetry
+    cnn_memory = {"status": "unavailable", "reason": "No CNN memory data was provided."} \
+        if cnn_memory is None else cnn_memory
+    torch_info = {} if torch_info is None else torch_info
     root = Path(settings["output_dir"])
     root.mkdir(parents=True, exist_ok=True)
     prefix = f"{settings['run']}-{settings['trajectory']}-{settings['domain']}-"
     folder = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
     summary = summarize(rows)
+    comparisons = compare_forecasts(rows)
     write_csv(folder / "predictions.csv", rows)
     write_csv(folder / "summary.csv", summary)
+    comparison_fields = [
+        "mode", "horizon_frames", "method_a", "method_b", "matched_cases",
+        "a_wins", "b_wins", "ties", "a_win_percent", "b_win_percent", "tie_percent",
+        "a_mean_error_m", "b_mean_error_m", "a_median_error_m", "b_median_error_m",
+        "mean_error_delta_a_minus_b_m",
+        "a_error_change_vs_b_percent",
+    ]
+    write_csv(folder / "comparisons.csv", comparisons, comparison_fields)
     metadata = {
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "result_type": "development_diagnostic",
@@ -158,4 +248,10 @@ def save_results(rows, settings, dt_seconds):
     }
     (folder / "run.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     save_figures(folder, rows, summary, dt_seconds, settings)
+    timings["results_export_seconds"] = time.perf_counter() - output_started
+    report = build_technical_report(
+        settings, dt_seconds, timings, device, device_name, telemetry, cnn_memory,
+        torch_info, run_started, process_started,
+    )
+    (folder / "technical.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return folder, summary
