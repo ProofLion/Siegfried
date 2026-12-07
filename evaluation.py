@@ -1,6 +1,7 @@
 """Evaluate current-image poses and future positions as separate tasks."""
 
 from collections import defaultdict
+import time
 
 import numpy as np
 
@@ -58,6 +59,8 @@ def select_origins(frame_count, settings):
         raise ValueError("mode must be direct or recursive.")
     if settings["run"] != "cnn" and settings["history"] < 3:
         raise ValueError("GDF requires a history of at least three frames.")
+    if settings["run"] != "gdf" and settings.get("batch_size", 32) < 1:
+        raise ValueError("batch-size must be positive.")
     first = settings["start_index"] + settings["history"] - 1
     origins = [first + sample * settings["stride"] for sample in range(settings["samples"])]
     future = 0 if settings["run"] == "cnn" else max(settings["horizons"])
@@ -115,7 +118,8 @@ def mark_common_cases(rows):
             row["comparison_included"] = included
 
 
-def evaluate(frames, dt_seconds, settings, gdf_predict=predict_gdf, cnn_estimate=None, progress=None):
+def evaluate(frames, dt_seconds, settings, gdf_predict=predict_gdf, cnn_estimate=None,
+             progress=None, timings=None):
     """Run selected tasks. Each model failure becomes a row, not a substituted prediction."""
     origins = select_origins(len(frames), settings)
     if not np.isfinite(dt_seconds) or dt_seconds <= 0:
@@ -125,26 +129,89 @@ def evaluate(frames, dt_seconds, settings, gdf_predict=predict_gdf, cnn_estimate
         raise ValueError("This run needs a CNN estimator.")
     horizons = sorted(set(settings["horizons"]))
     rows, cache = [], {}
+    timings = timings if timings is not None else {}
+    timings["cnn_inference_seconds"] = 0.0
+    timings["cnn_images_requested"] = 0
+    timings["cnn_batch_fallbacks"] = 0
+    timings["cnn_batch_fallback_errors"] = []
+    timings["forecast_method_seconds"] = {}
 
-    def cnn_pose(index):
-        # Cache failures too, so an unreadable image is not retried for each window.
-        if index not in cache:
-            try:
-                pose = np.asarray(cnn_estimate(frames[index]["image_path"]), dtype=float)
-                if pose.shape != (7,) or not np.isfinite(pose).all() or np.linalg.norm(pose[3:]) == 0:
-                    raise ValueError("CNN must return a finite seven-value pose with a nonzero quaternion.")
-                cache[index] = pose.copy()
-            except Exception as error:
-                cache[index] = error
-        if isinstance(cache[index], Exception):
-            raise cache[index]
-        return cache[index].copy()
+    def synchronize_cnn():
+        synchronize = getattr(cnn_estimate, "synchronize", None)
+        if synchronize is not None:
+            synchronize()
+
+    def timed_cnn_call(function, *args):
+        synchronize_cnn()
+        started = time.perf_counter()
+        try:
+            return function(*args)
+        finally:
+            synchronize_cnn()
+            timings["cnn_inference_seconds"] += time.perf_counter() - started
+
+    def cache_pose(index, prediction):
+        try:
+            pose = np.asarray(prediction, dtype=float)
+            if pose.shape != (7,) or not np.isfinite(pose).all() or np.linalg.norm(pose[3:]) == 0:
+                raise ValueError("CNN must return a finite seven-value pose with a nonzero quaternion.")
+            cache[index] = pose.copy()
+        except Exception as error:
+            cache[index] = error
 
     jobs = []
     if run in ("gdf", "compare"):
         jobs.extend((("gdf", "labels", gdf_predict), ("persistence_labels", "labels", baseline.predict)))
     if run in ("combined", "compare"):
         jobs.extend((("cnn_gdf", "cnn", gdf_predict), ("persistence_cnn", "cnn", baseline.predict)))
+
+    cnn_indexes = set(origins if run in ("cnn", "compare") else ())
+    for method, source, _ in jobs:
+        if source != "cnn":
+            continue
+        for origin in origins:
+            first = origin if method.startswith("persistence") else origin - settings["history"] + 1
+            cnn_indexes.update(range(first, origin + 1))
+    timings["cnn_images_requested"] = len(cnn_indexes)
+
+    predict_many = getattr(cnn_estimate, "predict_many", None)
+    if cnn_indexes and callable(predict_many):
+        indexes = sorted(cnn_indexes)
+        batch_size = settings.get("batch_size", 32)
+        for start in range(0, len(indexes), batch_size):
+            batch_indexes = indexes[start:start + batch_size]
+            if progress:
+                progress(f"CNN inference images {start + 1}-{start + len(batch_indexes)}/{len(indexes)}")
+            paths = [frames[index]["image_path"] for index in batch_indexes]
+            try:
+                predictions = timed_cnn_call(predict_many, paths)
+                if len(predictions) != len(batch_indexes):
+                    raise ValueError("Batched CNN returned a different number of poses than requested.")
+            except Exception as batch_error:
+                timings["cnn_batch_fallbacks"] += 1
+                message = f"{type(batch_error).__name__}: {batch_error}"
+                timings["cnn_batch_fallback_errors"].append(message)
+                if progress:
+                    progress(f"Batched CNN inference failed ({message}); retrying images individually.")
+                for index, path in zip(batch_indexes, paths):
+                    try:
+                        cache_pose(index, timed_cnn_call(cnn_estimate, path))
+                    except Exception as error:
+                        cache[index] = error
+            else:
+                for index, prediction in zip(batch_indexes, predictions):
+                    cache_pose(index, prediction)
+
+    def cnn_pose(index):
+        # Cache failures too, so an unreadable image is not retried for each window.
+        if index not in cache:
+            try:
+                cache_pose(index, timed_cnn_call(cnn_estimate, frames[index]["image_path"]))
+            except Exception as error:
+                cache[index] = error
+        if isinstance(cache[index], Exception):
+            raise cache[index]
+        return cache[index].copy()
 
     for sample, origin in enumerate(origins):
         if progress:
@@ -157,6 +224,7 @@ def evaluate(frames, dt_seconds, settings, gdf_predict=predict_gdf, cnn_estimate
             rows.append(prediction_row(frames, dt_seconds, "pose_estimation", "cnn", "images",
                                        origin, 0, "current", prediction, error))
         for method, source, predict in jobs:
+            method_started = time.perf_counter()
             first = origin if method.startswith("persistence") else origin - settings["history"] + 1
             try:
                 if source == "labels":
@@ -175,5 +243,9 @@ def evaluate(frames, dt_seconds, settings, gdf_predict=predict_gdf, cnn_estimate
                         error = problem
                 rows.append(prediction_row(frames, dt_seconds, "forecast", method, source, origin,
                                            horizon, settings["mode"], prediction, error))
+            timings["forecast_method_seconds"][method] = (
+                timings["forecast_method_seconds"].get(method, 0.0)
+                + time.perf_counter() - method_started
+            )
     mark_common_cases(rows)
     return rows
