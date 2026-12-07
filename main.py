@@ -2,11 +2,13 @@
 
 import argparse
 from pathlib import Path
+import time
 
 from data_loader import load_trajectory
 from evaluation import evaluate, forecast, select_origins
 from model_adapters import make_cnn_estimator
-from results import print_summary, save_results
+from results import compare_forecasts, print_summary, save_results
+from technical_report import NvidiaSmiSampler
 
 ROOT = Path(__file__).resolve().parent
 
@@ -24,6 +26,9 @@ def build_parser():
     parser.add_argument("--start-index", type=int, default=0, help="First frame of the first history (zero-based)")
     parser.add_argument("--samples", type=int, default=20, help="Number of observation windows")
     parser.add_argument("--stride", type=int, default=10, help="Frames between window starts")
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto",
+                        help="CNN device: auto uses CUDA when available, otherwise CPU")
+    parser.add_argument("--batch-size", type=int, default=32, help="CNN inference batch size")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "outputs")
     return parser
 
@@ -31,23 +36,65 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     settings = vars(parser.parse_args(argv))
+    run_started = time.perf_counter()
+    process_started = time.process_time()
+    timings = {}
+    telemetry_sampler = None
     try:
+        started = time.perf_counter()
         frames, dt = load_trajectory(settings["data_dir"], settings["trajectory"], settings["domain"])
         select_origins(len(frames), settings)  # Check bounds before loading a CNN.
-        estimator = None if settings["run"] == "gdf" else make_cnn_estimator(settings["checkpoint"])
+        timings["data_loading_seconds"] = time.perf_counter() - started
+
+        started = time.perf_counter()
+        estimator = None if settings["run"] == "gdf" else make_cnn_estimator(
+            settings["checkpoint"], settings["device"]
+        )
+        timings["cnn_model_loading_seconds"] = (
+            time.perf_counter() - started if estimator is not None else 0.0
+        )
+        device = str(estimator.device) if estimator is not None else "not_used"
+        if estimator is not None:
+            estimator.reset_peak_memory_stats()
+        telemetry_sampler = NvidiaSmiSampler(enabled=device.startswith("cuda"))
+        telemetry_sampler.start()
+
         print(f"Development diagnostics: {settings['run']} / {settings['trajectory']} / {settings['domain']}")
         print(f"Timestep: {dt:g} s. Model files and checkpoint are used as-is; no training.")
+        print(f"CNN execution device: {device}. GDF uses CPU.")
+        if settings["device"] == "auto" and estimator is not None and device == "cpu":
+            print("CUDA is unavailable in this PyTorch environment; auto selected CPU.")
+
+        started = time.perf_counter()
         rows = evaluate(frames, dt, settings, cnn_estimate=estimator,
-                        progress=lambda message: print(message, flush=True))
-        folder, summary = save_results(rows, settings, dt)
-        print_summary(summary)
+                        progress=lambda message: print(message, flush=True), timings=timings)
+        timings["evaluation_seconds"] = time.perf_counter() - started
+        telemetry = telemetry_sampler.stop()
+        cnn_memory = (
+            estimator.memory_usage() if estimator is not None
+            else {"status": "not_applicable", "reason": "This run did not use the CNN."}
+        )
+        torch_info = None if estimator is None else {
+            "runtime_version": estimator.torch.__version__,
+            "cuda_available": estimator.torch.cuda.is_available(),
+            "cuda_runtime_version": estimator.torch.version.cuda,
+        }
+        folder, summary = save_results(
+            rows, settings, dt, timings=timings, device=device,
+            device_name=estimator.device_name if estimator is not None else None,
+            telemetry=telemetry, cnn_memory=cnn_memory, torch_info=torch_info,
+            run_started=run_started, process_started=process_started,
+        )
+        print_summary(summary, compare_forecasts(rows))
         failures = sum(row["status"] == "failed" for row in rows)
         print(f"\nRecorded failures: {failures}. Details are in predictions.csv.")
-        print(f"Results: {folder}")
+        print(f"Results: {folder} (including comparisons.csv and technical.json)")
         if settings["run"] != "gdf":
             print("CNN checkpoint training split is unrecorded; treat CNN results as development diagnostics.")
         return 1 if failures else 0
     except (OSError, ValueError, RuntimeError, ImportError) as error:
+        if telemetry_sampler is not None:
+            telemetry_sampler.stop()
         parser.exit(2, f"Experiment error: {error}\n")
 
 
