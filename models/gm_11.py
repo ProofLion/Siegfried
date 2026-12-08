@@ -4,7 +4,7 @@ import numpy as np
 
 from models.abstract_grey_model import AbstractGreyModel
 
-class GM_MN(AbstractGreyModel):
+class GM_11(AbstractGreyModel):
     def __init__(self, m: int, n: int) -> None:
         self.m = m
         self.n = n
@@ -22,6 +22,9 @@ class GM_MN(AbstractGreyModel):
         return self
 
     def predict(self, t: int | np.ndarray) -> float | np.ndarray:
+        if abs(self.a) < 1e-8:
+            return self.X[0] + self.b * (t - 1)
+
         return (
             (self.X[0] - (self.b / self.a))
             * np.exp(-self.a * (t - 1))
