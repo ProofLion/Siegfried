@@ -12,7 +12,7 @@ class GM_MN(AbstractGreyModel):
         self,
         m: int = 1,
         n: int = 1,
-        u: Callable[[float | np.ndarray]] | None = None
+        u: Callable[[float | np.ndarray], np.ndarray] | None = None
     ) -> None:
         self.m = m
         self.n = n
