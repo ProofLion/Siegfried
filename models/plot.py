@@ -53,7 +53,7 @@ def baseline_jump(
             gdf.window_size = window_size
 
             gdf.update(data_axis[:window_size])
-            predict = gdf.predict(t, returns_cumsum = True)
+            predict = gdf.predict(np.arange(1, data.shape[0] - window_size + 1), returns_cumsum = True)
 
             y = predict[window_size:]
             x = t[window_size:]
@@ -133,7 +133,7 @@ def coupled_jump(
         gdf.update(data[:window_size])
 
         try:
-            predict = gdf.predict(t)
+            predict = gdf.predict( np.arange(1, data.shape[0] - window_size + 1) )
             
         except ValueError as e:
             print(str(e))
@@ -142,7 +142,7 @@ def coupled_jump(
 
         x = t[window_size:]
         for i in range(dim):
-            y = predict[window_size:, i]
+            y = predict[:, i]
 
             ax[0, i].plot(x, y, label = f"Window Size = {window_size}", alpha = 0.5)
 
