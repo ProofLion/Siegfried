@@ -40,7 +40,13 @@ class GM_MN(AbstractGreyModel):
         if k - 1 < d + p + 1:
             raise ValueError(f"Need at least {d + p + 2} samples, got {k}")
 
-        Pi = np.linalg.lstsq(Omega, X[1:], rcond=None)[0]
+        # original least squares
+        # Pi = np.linalg.lstsq(Omega, X[1:], rcond=None)[0]
+
+        # Ridge regularization
+        lam = 1e-6 * np.trace(Omega.T @ Omega) / Omega.shape[1]
+        Pi = np.linalg.solve(Omega.T @ Omega + lam * np.eye(Omega.shape[1]), Omega.T @ X[1:])
+
         self.A, self.B, self.eta = Pi[:d].T, Pi[d:d + p].T, Pi[-1]
 
         return self

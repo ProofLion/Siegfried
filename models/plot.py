@@ -28,6 +28,8 @@ def compute_margin(data: np.ndarray) -> tuple[int, int]:
 
     return (min - margin, max + margin)
 
+def mse(true, pred):
+    return np.mean((true - pred) ** 2)
 
 def baseline_jump(
     gdf: GDF,
@@ -53,11 +55,8 @@ def baseline_jump(
             gdf.update(data_axis[:window_size])
             predict = gdf.predict(t, returns_cumsum = True)
 
-            in_bounds = ((y_lim[0] <= predict) & (predict <= y_lim[1])).any(axis = 1)[window_size:]
-
-            x = t[window_size:]
-
             y = predict[window_size:]
+            x = t[window_size:]
 
             ax[0, i].plot(x, y, label = f"Window Size = {window_size}", alpha = 0.5)
 
@@ -68,10 +67,13 @@ def baseline_metabolize(
     gdf: GDF,
     data: np.ndarray,
     t: np.ndarray,
-    window_sizes: np.ndarray
-) -> None:
+    window_sizes: np.ndarray,
+    steps: int
+) -> np.ndarray:
     dim = data.shape[1]
     fig, ax = plt.subplots(1, dim, squeeze = False)
+
+    errors = np.zeros( (dim, len(window_sizes)) )
 
     for i in range(dim):
         data_axis = data[:, [i]]
@@ -82,32 +84,30 @@ def baseline_metabolize(
         ax[0, i].set_xlabel("t")
         ax[0, i].set_ylabel(AXES[i])
 
-        for window_size in window_sizes:
-            predictions = []
+        for j, window_size in enumerate(window_sizes):
+            predictions = np.array([])
 
             gdf.window_size = window_size
 
-            gdf.update(data_axis[:window_size])
-            head = window_size
+            end = data.shape[0] - window_size
 
-            for _ in range(t.shape[0] - window_size):
-                predict = gdf.predict(window_size + 1, returns_cumsum = True)[0, 0]
+            for tail in range(0, end, steps):
+                gdf.update(data_axis[tail : tail + window_size])
 
-                predictions.append(predict)
-                gdf.update(data_axis[head])
+                predict = gdf.predict(np.arange(1, steps + 1), returns_cumsum = True)
 
-                head += 1
+                predictions = predict if predictions.size == 0 else np.vstack([predictions, predict])
 
-            y = np.array(predictions)
+            x = np.arange(window_size, predictions.shape[0] + window_size)
 
-            in_bounds = (y_lim[0] <= y) & (y <= y_lim[1])
+            ax[0, i].plot(x, predictions, label = f"Window Size = {window_size}", alpha = 0.5)
 
-            x = t[window_size:]
-
-            ax[0, i].plot(x, y, label = f"Window Size = {window_size}", alpha = 0.5)
+            errors[i, j] = mse(data_axis[window_size:], predictions[: end])
 
     ax[0, -1].legend()
     plt.show(block = False)
+
+    return errors
 
 def coupled_jump(
     gdf: GDF,
@@ -118,7 +118,6 @@ def coupled_jump(
     dim = data.shape[1]
     fig, ax = plt.subplots(1, dim, squeeze = False)
 
-    y_lims = []
     for i in range(dim):
         data_axis = data[:, [i]]
 
@@ -127,8 +126,6 @@ def coupled_jump(
         ax[0, i].set_ylim(*y_lim)
         ax[0, i].set_xlabel("t")
         ax[0, i].set_ylabel(AXES[i])
-
-        y_lims.append(y_lim)
 
     for window_size in window_sizes:
         gdf.window_size = window_size
@@ -143,8 +140,8 @@ def coupled_jump(
             plt.close(fig)
             return
 
+        x = t[window_size:]
         for i in range(dim):
-            x = t[window_size:]
             y = predict[window_size:, i]
 
             ax[0, i].plot(x, y, label = f"Window Size = {window_size}", alpha = 0.5)
@@ -156,12 +153,14 @@ def coupled_metabolize(
     gdf: GDF,
     data: np.ndarray,
     t: np.ndarray,
-    window_sizes: np.ndarray
-) -> None:
+    window_sizes: np.ndarray,
+    steps: int,
+) -> np.ndarray | None:
     dim = data.shape[1]
     fig, ax = plt.subplots(1, dim, squeeze = False)
 
-    y_lims = []
+    errors = np.zeros( (dim, len(window_sizes)) )
+
     for i in range(dim):
         data_axis = data[:, [i]]
 
@@ -171,40 +170,38 @@ def coupled_metabolize(
         ax[0, i].set_xlabel("t")
         ax[0, i].set_ylabel(AXES[i])
 
-        y_lims.append(y_lim)
+    for j, window_size in enumerate(window_sizes):
+        predictions = np.array([])
 
-    for window_size in window_sizes:
-        predictions = []
-        
         gdf.window_size = window_size
 
-        gdf.update(data[:window_size])
-        head = window_size
+        end = data.shape[0] - window_size
 
-        for _ in range(t.shape[0] - window_size):
+        for tail in range(0, end, steps):
+            gdf.update(data[tail : tail + window_size])
+
             try:
-                predict = gdf.predict(window_size + 1)[0]
+                predict = gdf.predict( np.arange(1, steps + 1) )
 
             except ValueError as e:
                 print(str(e))
                 plt.close(fig)
-                return
+                return None
             
-            predictions.append(predict)
-            gdf.update(data[head])
+            predictions = predict if predictions.size == 0 else np.vstack([predictions, predict])
 
-            head += 1
-
-        predictions = np.array(predictions)
-        
-        for i in range(data.shape[1]):
-            x = t[window_size:]
+        x = np.arange(window_size, predictions.shape[0] + window_size)
+        for i in range(dim):
             y = predictions[:, i]
 
             ax[0, i].plot(x, y, label = f"Window Size = {window_size}", alpha = 0.5)
 
+            errors[i, j] = mse(data[window_size:, i], y[: end])
+
     ax[0, -1].legend()
     plt.show(block = False)
+
+    return errors
 
 def main():
     parser = argparse.ArgumentParser()
@@ -218,26 +215,52 @@ def main():
         help = "List of integers for GDF window size"
     )
 
+    parser.add_argument(
+        "-s",
+        "--steps",
+        type = int,
+        default = 1,
+        help = "Steps ahead to predict for metabolism"
+    )
+
     args = parser.parse_args()
 
     window_sizes = args.window_size
+    steps = args.steps
 
     roe1, roe1_q, roe1_r, roe1_size = roe_load("shirtv1/roe1/roe1.json")
 
     roe1_t = np.arange(roe1_size)
 
     gdf_baseline = GDF(GM_11(), GM_11(), 1)
-    gdf_coupled = GDF(GM_MN(), GM_MN(), 1)
 
     baseline_jump(gdf_baseline, roe1_r, roe1_t, window_sizes)
+    baseline_r_error = baseline_metabolize(gdf_baseline, roe1_r, roe1_t, window_sizes, steps)
+
     baseline_jump(gdf_baseline, roe1_q, roe1_t, window_sizes)
-    baseline_metabolize(gdf_baseline, roe1_r, roe1_t, window_sizes)
-    baseline_metabolize(gdf_baseline, roe1_q, roe1_t, window_sizes)
+    baseline_q_error = baseline_metabolize(gdf_baseline, roe1_q, roe1_t, window_sizes, steps)
+
+    gdf_coupled = GDF(GM_MN(), GM_MN(), 1)
 
     coupled_jump(gdf_coupled, roe1_r, roe1_t, window_sizes)
+    coupled_r_error = coupled_metabolize(gdf_coupled, roe1_r, roe1_t, window_sizes, steps)
+
+    gdf_coupled.clear()
+
     coupled_jump(gdf_coupled, roe1_q, roe1_t, window_sizes)
-    coupled_metabolize(gdf_coupled, roe1_r, roe1_t, window_sizes)
-    coupled_metabolize(gdf_coupled, roe1_q, roe1_t, window_sizes)
+    coupled_q_error = coupled_metabolize(gdf_coupled, roe1_q, roe1_t, window_sizes, steps)
+
+    print(
+        "\n"
+        "Baseline r error:\n"
+       f"{baseline_r_error}\n\n"
+        "Baseline q error:\n"
+       f"{baseline_q_error}\n\n"
+        "Coupled r error:\n"
+       f"{coupled_r_error}\n\n"
+        "Coupled q error:\n"
+       f"{coupled_q_error}\n"
+    )
 
     plt.show()
 

@@ -21,6 +21,9 @@ class GDF():
     def ready(self) -> bool:
         return self.history.shape[0] == self.window_size
 
+    def clear(self) -> None:
+        self.history = np.array([])
+
     def update(
         self,
         x: float | np.ndarray,
