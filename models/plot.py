@@ -9,6 +9,7 @@ from models.gm_11 import GM_11
 from models.gm_mn import GM_MN
 
 MARGIN = 0.2
+AXES = ["x", "y", "z", "w"]
 
 def roe_load(
     path: str
@@ -28,20 +29,23 @@ def compute_margin(data: np.ndarray) -> tuple[int, int]:
     return (min - margin, max + margin)
 
 
-def position_baseline_jump(
+def baseline_jump(
     gdf: GDF,
     data: np.ndarray,
     t: np.ndarray,
     window_sizes: np.ndarray
 ) -> None:
-    fig, ax = plt.subplots(1, 3)
+    dim = data.shape[1]
+    fig, ax = plt.subplots(1, dim, squeeze = False)
 
-    for i in range(3):
+    for i in range(dim):
         data_axis = data[:, [i]]
 
         y_lim = compute_margin(data_axis)
-        ax[i].plot(t, data_axis, label = "Actual Position")
-        ax[i].set_ylim(*y_lim)
+        ax[0, i].plot(t, data_axis, label = "Actual")
+        ax[0, i].set_ylim(*y_lim)
+        ax[0, i].set_xlabel("t")
+        ax[0, i].set_ylabel(AXES[i])
 
         for window_size in window_sizes:
             gdf.window_size = window_size
@@ -55,29 +59,32 @@ def position_baseline_jump(
 
             y = predict[window_size:]
 
-            ax[i].plot(x, y, label = f"Window Size = {window_size}", alpha = 0.5)
+            ax[0, i].plot(x, y, label = f"Window Size = {window_size}", alpha = 0.5)
 
-    ax[-1].legend()
+    ax[0, -1].legend()
     plt.show(block = False)
 
-def position_baseline_metabolize(
+def baseline_metabolize(
     gdf: GDF,
     data: np.ndarray,
     t: np.ndarray,
     window_sizes: np.ndarray
 ) -> None:
-    fig, ax = plt.subplots(1, 3)
+    dim = data.shape[1]
+    fig, ax = plt.subplots(1, dim, squeeze = False)
 
-    for i in range(3):
+    for i in range(dim):
         data_axis = data[:, [i]]
 
         y_lim = compute_margin(data_axis)
-        ax[i].plot(t, data_axis, label = "Actual Position")
-        ax[i].set_ylim(*y_lim)
+        ax[0, i].plot(t, data_axis, label = "Actual")
+        ax[0, i].set_ylim(*y_lim)
+        ax[0, i].set_xlabel("t")
+        ax[0, i].set_ylabel(AXES[i])
 
         for window_size in window_sizes:
             predictions = []
-            
+
             gdf.window_size = window_size
 
             gdf.update(data_axis[:window_size])
@@ -85,12 +92,11 @@ def position_baseline_metabolize(
 
             for _ in range(t.shape[0] - window_size):
                 predict = gdf.predict(window_size + 1, returns_cumsum = True)[0, 0]
-                
+
                 predictions.append(predict)
                 gdf.update(data_axis[head])
 
                 head += 1
-
 
             y = np.array(predictions)
 
@@ -98,26 +104,29 @@ def position_baseline_metabolize(
 
             x = t[window_size:]
 
-            ax[i].plot(x, y, label = f"Window Size = {window_size}", alpha = 0.5)
+            ax[0, i].plot(x, y, label = f"Window Size = {window_size}", alpha = 0.5)
 
-    ax[-1].legend()
+    ax[0, -1].legend()
     plt.show(block = False)
 
-def position_coupled_jump(
+def coupled_jump(
     gdf: GDF,
     data: np.ndarray,
     t: np.ndarray,
     window_sizes: np.ndarray
 ) -> None:
-    fig, ax = plt.subplots(1, 3)
+    dim = data.shape[1]
+    fig, ax = plt.subplots(1, dim, squeeze = False)
 
     y_lims = []
-    for i in range(3):
+    for i in range(dim):
         data_axis = data[:, [i]]
 
         y_lim = compute_margin(data_axis)
-        ax[i].plot(t, data_axis, label = "Actual Position")
-        ax[i].set_ylim(*y_lim)
+        ax[0, i].plot(t, data_axis, label = "Actual")
+        ax[0, i].set_ylim(*y_lim)
+        ax[0, i].set_xlabel("t")
+        ax[0, i].set_ylabel(AXES[i])
 
         y_lims.append(y_lim)
 
@@ -134,30 +143,33 @@ def position_coupled_jump(
             plt.close(fig)
             return
 
-        for i in range(3):
+        for i in range(dim):
             x = t[window_size:]
             y = predict[window_size:, i]
 
-            ax[i].plot(x, y, label = f"Window Size = {window_size}", alpha = 0.5)
+            ax[0, i].plot(x, y, label = f"Window Size = {window_size}", alpha = 0.5)
 
-    ax[-1].legend()
+    ax[0, -1].legend()
     plt.show(block = False)
 
-def position_coupled_metabolize(
+def coupled_metabolize(
     gdf: GDF,
     data: np.ndarray,
     t: np.ndarray,
     window_sizes: np.ndarray
 ) -> None:
-    fig, ax = plt.subplots(1, 3)
+    dim = data.shape[1]
+    fig, ax = plt.subplots(1, dim, squeeze = False)
 
     y_lims = []
-    for i in range(3):
+    for i in range(dim):
         data_axis = data[:, [i]]
 
         y_lim = compute_margin(data_axis)
-        ax[i].plot(t, data_axis, label = "Actual Position")
-        ax[i].set_ylim(*y_lim)
+        ax[0, i].plot(t, data_axis, label = "Actual")
+        ax[0, i].set_ylim(*y_lim)
+        ax[0, i].set_xlabel("t")
+        ax[0, i].set_ylabel(AXES[i])
 
         y_lims.append(y_lim)
 
@@ -185,13 +197,13 @@ def position_coupled_metabolize(
 
         predictions = np.array(predictions)
         
-        for i in range(3):
+        for i in range(data.shape[1]):
             x = t[window_size:]
             y = predictions[:, i]
 
-            ax[i].plot(x, y, label = f"Window Size = {window_size}", alpha = 0.5)
+            ax[0, i].plot(x, y, label = f"Window Size = {window_size}", alpha = 0.5)
 
-    ax[-1].legend()
+    ax[0, -1].legend()
     plt.show(block = False)
 
 def main():
@@ -217,14 +229,17 @@ def main():
     gdf_baseline = GDF(GM_11(), GM_11(), 1)
     gdf_coupled = GDF(GM_MN(), GM_MN(), 1)
 
-    position_baseline_jump(gdf_baseline, roe1_r, roe1_t, window_sizes)
-    position_baseline_metabolize(gdf_baseline, roe1_r, roe1_t, window_sizes)
+    baseline_jump(gdf_baseline, roe1_r, roe1_t, window_sizes)
+    baseline_jump(gdf_baseline, roe1_q, roe1_t, window_sizes)
+    baseline_metabolize(gdf_baseline, roe1_r, roe1_t, window_sizes)
+    baseline_metabolize(gdf_baseline, roe1_q, roe1_t, window_sizes)
 
-    position_coupled_jump(gdf_coupled, roe1_r, roe1_t, window_sizes)
-    position_coupled_metabolize(gdf_coupled, roe1_r, roe1_t, window_sizes)
+    coupled_jump(gdf_coupled, roe1_r, roe1_t, window_sizes)
+    coupled_jump(gdf_coupled, roe1_q, roe1_t, window_sizes)
+    coupled_metabolize(gdf_coupled, roe1_r, roe1_t, window_sizes)
+    coupled_metabolize(gdf_coupled, roe1_q, roe1_t, window_sizes)
 
     plt.show()
-
 
 if __name__ == "__main__":
     main()
