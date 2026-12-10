@@ -22,11 +22,10 @@ class GM_MN(AbstractGreyModel):
         return self
 
     def predict(self, t: int | np.ndarray) -> float | np.ndarray:
-        return (
-            (self.X[0] - (self.b / self.a))
-            * np.exp(-self.a * (t - 1))
-            + self.b / self.a
-        )
+        elapsed = t - 1
+        # Analytic limit at a = 0 and a stable evaluation when a is near zero.
+        response = elapsed if self.a == 0 else -np.expm1(-self.a * elapsed) / self.a
+        return self.X[0] + (self.b - self.a * self.X[0]) * response
 
     def correct(self, t: int | np.ndarray) -> float | np.ndarray:
         return (

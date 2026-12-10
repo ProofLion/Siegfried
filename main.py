@@ -1,13 +1,14 @@
 """Run small CNN/GDF development experiments without editing model files."""
 
 import argparse
+from hashlib import file_digest
 from pathlib import Path
 import time
 
 from data_loader import load_trajectory
 from evaluation import evaluate, forecast, select_origins
 from model_adapters import make_cnn_estimator
-from results import compare_forecasts, print_summary, save_results
+from results import checkpoint_note, compare_forecasts, print_summary, save_results
 from technical_report import NvidiaSmiSampler
 
 ROOT = Path(__file__).resolve().parent
@@ -23,6 +24,8 @@ def build_parser():
     parser.add_argument("--history", type=int, default=10, help="Consecutive observed frames")
     parser.add_argument("--horizons", type=int, nargs="+", default=[1, 5, 10], help="Future frame offsets")
     parser.add_argument("--mode", choices=["direct", "recursive"], default="recursive")
+    parser.add_argument("--forecast-orientation", action="store_true",
+                        help="Evaluate future orientations alongside position forecasts")
     parser.add_argument("--start-index", type=int, default=0, help="First frame of the first history (zero-based)")
     parser.add_argument("--samples", type=int, default=20, help="Number of observation windows")
     parser.add_argument("--stride", type=int, default=10, help="Frames between window starts")
@@ -53,6 +56,9 @@ def main(argv=None):
         timings["cnn_model_loading_seconds"] = (
             time.perf_counter() - started if estimator is not None else 0.0
         )
+        if estimator is not None:
+            with estimator.checkpoint.open("rb") as checkpoint:
+                settings["checkpoint_sha256"] = file_digest(checkpoint, "sha256").hexdigest()
         device = str(estimator.device) if estimator is not None else "not_used"
         if estimator is not None:
             estimator.reset_peak_memory_stats()
@@ -62,6 +68,8 @@ def main(argv=None):
         print(f"Development diagnostics: {settings['run']} / {settings['trajectory']} / {settings['domain']}")
         print(f"Timestep: {dt:g} s. Model files and checkpoint are used as-is; no training.")
         print(f"CNN execution device: {device}. GDF uses CPU.")
+        if settings["forecast_orientation"]:
+            print("Forecast orientation: local quaternion GDF, persistence, and angular velocity.")
         if settings["device"] == "auto" and estimator is not None and device == "cpu":
             print("CUDA is unavailable in this PyTorch environment; auto selected CPU.")
 
@@ -89,8 +97,10 @@ def main(argv=None):
         failures = sum(row["status"] == "failed" for row in rows)
         print(f"\nRecorded failures: {failures}. Details are in predictions.csv.")
         print(f"Results: {folder} (including comparisons.csv and technical.json)")
+        if settings["forecast_orientation"]:
+            print("Orientation results also include orientation_comparisons.csv and orientation_errors.png.")
         if settings["run"] != "gdf":
-            print("CNN checkpoint training split is unrecorded; treat CNN results as development diagnostics.")
+            print(checkpoint_note(settings))
         return 1 if failures else 0
     except (OSError, ValueError, RuntimeError, ImportError) as error:
         if telemetry_sampler is not None:

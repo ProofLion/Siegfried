@@ -31,10 +31,9 @@ loaded_models = {}
 def load_image(image_path, image_size=(120, 192)):
     """Return one image as a tensor of shape (1, 1, height, width), values 0 to 1."""
     height, width = image_size
-    image = Image.open(image_path).resize((width, height))
-    number_grid = (
-        np.asarray(image, dtype=np.float32) / MAX_PIXEL_VALUE
-    )  # shape (height, width)
+    with Image.open(image_path) as source:
+        image = source.convert("L").resize((width, height))
+        number_grid = np.asarray(image, dtype=np.float32) / MAX_PIXEL_VALUE
     return torch.tensor(number_grid).reshape(
         1, 1, height, width
     )  # (batch, channels, height, width)

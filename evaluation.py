@@ -1,12 +1,14 @@
-"""Evaluate current-image poses and future positions as separate tasks."""
+"""Evaluate current-image poses and future trajectory forecasts."""
 
 from collections import defaultdict
+from functools import partial
 import time
 
 import numpy as np
 
 import baseline
 from model_adapters import predict_gdf
+import orientation_forecast
 
 POSE_NAMES = ("x", "y", "z", "qw", "qx", "qy", "qz")
 
@@ -18,8 +20,12 @@ def position_error_m(prediction, truth):
 
 def rotation_error_deg(prediction, truth):
     """Shortest rotation angle; normalize both quaternions and ignore their sign."""
-    guess_q = np.asarray(prediction, dtype=float)[..., 3:]
-    true_q = np.asarray(truth, dtype=float)[..., 3:]
+    return _quaternion_error_deg(
+        np.asarray(prediction, dtype=float)[..., 3:], np.asarray(truth, dtype=float)[..., 3:]
+    )
+
+
+def _quaternion_error_deg(guess_q, true_q):
     guess_norm = np.linalg.norm(guess_q, axis=-1, keepdims=True)
     true_norm = np.linalg.norm(true_q, axis=-1, keepdims=True)
     if np.any(guess_norm == 0) or np.any(true_norm == 0):
@@ -55,6 +61,8 @@ def select_origins(frame_count, settings):
         raise ValueError("horizons must be positive frame counts.")
     if settings["run"] not in ("cnn", "gdf", "combined", "compare"):
         raise ValueError("run must be cnn, gdf, combined, or compare.")
+    if settings["run"] == "cnn" and settings.get("forecast_orientation", False):
+        raise ValueError("--forecast-orientation requires a gdf, combined, or compare run.")
     if settings["mode"] not in ("direct", "recursive"):
         raise ValueError("mode must be direct or recursive.")
     if settings["run"] != "cnn" and settings["history"] < 3:
@@ -88,12 +96,20 @@ def prediction_row(frames, dt, task, method, source, origin, horizon, mode, pred
         return row
     try:
         prediction = np.asarray(prediction, dtype=float)
-        expected = (7,) if task == "pose_estimation" else (3,)
+        names = {
+            "pose_estimation": POSE_NAMES,
+            "forecast": POSE_NAMES[:3],
+            "orientation_forecast": POSE_NAMES[3:],
+        }[task]
+        expected = (len(names),)
         if prediction.shape != expected or not np.isfinite(prediction).all():
             raise ValueError(f"Expected a finite prediction with shape {expected}.")
-        row.update({f"pred_{name}": float(value) for name, value in zip(POSE_NAMES, prediction)})
+        row.update({f"pred_{name}": float(value) for name, value in zip(names, prediction)})
         with np.errstate(over="raise", invalid="raise", divide="raise"):
-            row["position_error_m"] = float(position_error_m(prediction, truth))
+            if task == "orientation_forecast":
+                row["rotation_error_deg"] = float(_quaternion_error_deg(prediction, truth[3:]))
+            else:
+                row["position_error_m"] = float(position_error_m(prediction, truth))
             if task == "pose_estimation":
                 row["rotation_error_deg"] = float(rotation_error_deg(prediction, truth))
         row["status"] = "ok"
@@ -110,7 +126,7 @@ def mark_common_cases(rows):
         if row["task"] == "pose_estimation":
             row["comparison_included"] = row["status"] == "ok"
         else:
-            key = (row["origin_index"], row["target_index"], row["mode"])
+            key = (row["task"], row["origin_index"], row["target_index"], row["mode"])
             groups[key].append(row)
     for group in groups.values():
         included = all(row["status"] == "ok" for row in group)
@@ -160,17 +176,30 @@ def evaluate(frames, dt_seconds, settings, gdf_predict=predict_gdf, cnn_estimate
             cache[index] = error
 
     jobs = []
+    sources = []
     if run in ("gdf", "compare"):
-        jobs.extend((("gdf", "labels", gdf_predict), ("persistence_labels", "labels", baseline.predict)))
+        sources.append(("labels", "gdf"))
     if run in ("combined", "compare"):
-        jobs.extend((("cnn_gdf", "cnn", gdf_predict), ("persistence_cnn", "cnn", baseline.predict)))
+        sources.append(("cnn", "cnn_gdf"))
+    for source, method in sources:
+        jobs.extend((
+            ("forecast", method, source, gdf_predict),
+            ("forecast", f"persistence_{source}", source, baseline.predict),
+        ))
+    if settings.get("forecast_orientation", False):
+        timings["orientation_method_seconds"] = {}
+        predict_orientation = partial(orientation_forecast.predict_gdf, rotation_vector_forecast=gdf_predict)
+        for source, method in sources:
+            jobs.extend((
+                ("orientation_forecast", method, source, predict_orientation),
+                ("orientation_forecast", f"persistence_{source}", source, orientation_forecast.predict_persistence),
+                ("orientation_forecast", f"angular_velocity_{source}", source, orientation_forecast.predict_angular_velocity),
+            ))
 
     cnn_indexes = set(origins if run in ("cnn", "compare") else ())
-    for method, source, _ in jobs:
-        if source != "cnn":
-            continue
+    if run in ("combined", "compare"):
         for origin in origins:
-            first = origin if method.startswith("persistence") else origin - settings["history"] + 1
+            first = origin - settings["history"] + 1
             cnn_indexes.update(range(first, origin + 1))
     timings["cnn_images_requested"] = len(cnn_indexes)
 
@@ -223,14 +252,15 @@ def evaluate(frames, dt_seconds, settings, gdf_predict=predict_gdf, cnn_estimate
                 prediction, error = None, problem
             rows.append(prediction_row(frames, dt_seconds, "pose_estimation", "cnn", "images",
                                        origin, 0, "current", prediction, error))
-        for method, source, predict in jobs:
+        for task, method, source, predict in jobs:
             method_started = time.perf_counter()
             first = origin if method.startswith("persistence") else origin - settings["history"] + 1
+            components = slice(3, None) if task == "orientation_forecast" else slice(0, 3)
             try:
                 if source == "labels":
-                    history = np.array([frame["pose"][:3] for frame in frames[first:origin + 1]])
+                    history = np.array([frame["pose"][components] for frame in frames[first:origin + 1]])
                 else:
-                    history = np.array([cnn_pose(index)[:3] for index in range(first, origin + 1)])
+                    history = np.array([cnn_pose(index)[components] for index in range(first, origin + 1)])
                 history_error = None
             except Exception as error:
                 history, history_error = None, error
@@ -241,11 +271,10 @@ def evaluate(frames, dt_seconds, settings, gdf_predict=predict_gdf, cnn_estimate
                         prediction = forecast(history, predict, horizon, dt_seconds, settings["mode"])[-1]
                     except Exception as problem:
                         error = problem
-                rows.append(prediction_row(frames, dt_seconds, "forecast", method, source, origin,
+                rows.append(prediction_row(frames, dt_seconds, task, method, source, origin,
                                            horizon, settings["mode"], prediction, error))
-            timings["forecast_method_seconds"][method] = (
-                timings["forecast_method_seconds"].get(method, 0.0)
-                + time.perf_counter() - method_started
-            )
+            timing_key = "orientation_method_seconds" if task == "orientation_forecast" else "forecast_method_seconds"
+            method_times = timings[timing_key]
+            method_times[method] = method_times.get(method, 0.0) + time.perf_counter() - method_started
     mark_common_cases(rows)
     return rows

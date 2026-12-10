@@ -25,6 +25,7 @@ For a small customized run, or to see all options:
 
 ```powershell
 uv run python main.py --run compare --trajectory roe2 --domain lightbox --samples 5 --mode direct
+uv run python main.py --run compare --trajectory roe2 --domain lightbox --samples 5 --mode direct --forecast-orientation
 uv run python main.py --help
 ```
 
@@ -33,6 +34,13 @@ Defaults: ROE1 synthetic, 10 observed frames, horizons 1/5/10, recursive mode,
 frames are 5 seconds apart. Direct mode jumps to a target; recursive mode feeds
 one-step predictions back into the history. Stride spaces windows while each
 history keeps consecutive frames. `--start-index` is the first history's start.
+
+`--forecast-orientation` adds future rotation estimates to `gdf`, `combined`,
+and `compare`. It applies the scalar Grey Models to local rotation vectors
+centered on the last observed orientation. It compares against holding the
+last orientation and assuming constant angular velocity. A history or forecast
+that crosses the local rotation chart boundary is recorded as an angular
+failure. Position comparisons use their own successful targets.
 
 CNN inference accepts `--device auto|cpu|cuda` (default `auto`) and
 `--batch-size N` (default 32). `auto` selects CUDA only when the installed
@@ -64,10 +72,13 @@ Each run creates a folder under `outputs/` containing:
 - `comparisons.csv`: paired forecast win/tie rates and mean error deltas for each
   horizon, using common successful targets.
 - `predictions.csv`: individual predictions, true values, errors, and failures.
-- `run.json`: experiment settings.
+- `run.json`: experiment settings, checkpoint SHA-256 and documented provenance when applicable.
 - `technical.json`: analytical complexity estimates, selected device, run timings,
   CPU utilization, and supported memory/GPU telemetry.
 - PNG figures: CNN errors, forecast errors by horizon, and an example x/y/z forecast.
+- With `--forecast-orientation`: angular comparison rows in `summary.csv`,
+  paired angular comparisons in `orientation_comparisons.csv`, and
+  `orientation_errors.png`.
 
 Forecasts are compared with holding the last observed position fixed, using
 common successful windows. Failed cases remain in the CSV; `N/A` means unavailable.
@@ -85,7 +96,11 @@ portable process-memory readings are not estimated and are marked unavailable.
 `timings` separates CNN image inference from forecast-method work; for an
 end-to-end CNN/GDF cost, consider both fields along with the overall elapsed time.
 
-`pose_model.pt` was trained only on SPEED+ synthetic images and never saw SHIRT, so in our own check (every 10th frame of each trajectory), CNN results on SHIRT are test results. Mean position error is 0.56 m (ROE1 synthetic), 0.28 m (ROE1 lightbox), 1.03 m (ROE2 synthetic), and 1.93 m (ROE2 lightbox), compared with 1.51 m (ROE1) and 1.34 m (ROE2) for always predicting the average SPEED+ position. Rotation error is 98° to 132°, close to chance, so the GDF and `combined` runs inherit these errors. GDF orientation is unfinished, and numerical failures are recorded.
+The team documents training the bundled `pose_model.pt` on SPEED+ synthetic images only.
+In our check on every tenth SHIRT frame, the CNN mean position errors were 0.56 m
+(ROE1 synthetic), 0.28 m (ROE1 lightbox), 1.03 m (ROE2 synthetic), and 1.93 m
+(ROE2 lightbox). Always predicting the SPEED+ training mean gives 1.51 m for ROE1
+and 1.34 m for ROE2. Mean CNN rotation errors span 98° to 132° across these settings.
 
 ## CNN pose estimator
 

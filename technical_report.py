@@ -163,6 +163,16 @@ def complexity_estimates(settings, cnn_images_requested):
             },
             "note": "Each direct target refits once; recursive forecasts refit at every predicted step.",
         }
+        if settings.get("forecast_orientation"):
+            estimates["orientation_forecasts"] = {
+                "complexity": expression,
+                "inputs": estimates["gdf_forecasts"]["inputs"],
+                "note": (
+                    "Each orientation GDF call maps L quaternions into rotation vectors, "
+                    "fits three scalar models, and converts one forecast back to a quaternion. "
+                    "The angular velocity baseline also scans L observations per call."
+                ),
+            }
     return estimates
 
 
