@@ -39,9 +39,9 @@ class GDF():
 
     def predict(
         self,
-        steps_ahead: int,
+        steps_ahead: float | np.ndarray,
         returns_cumsum: bool = False
-    ) -> float | np.ndarray:
+    ) -> np.ndarray:
         if not self.ready:
             raise ValueError(f"GDF requires {self.window_size} measurements, but only has {len(self.history)}")
         
@@ -58,14 +58,9 @@ class GDF():
 
         self.residual_model.fit(residuals)
 
-        print(self.base_model.predict(t))
-
-        def corrected_accumulated(t: int) -> np.ndarray:
+        def corrected_accumulated(t: float | np.ndarray) -> np.ndarray:
             return self.base_model.predict(t) + self.residual_model.correct(t)
 
-        if returns_cumsum:
-            return corrected_accumulated(t) - corrected_accumulated(t - 1)
-        else:
-            return corrected_accumulated(t)
+        return corrected_accumulated(t) - corrected_accumulated(t - 1) if returns_cumsum else corrected_accumulated(t)
 
 

@@ -11,11 +11,9 @@ class GM_MN(AbstractGreyModel):
     def __init__(
         self,
         m: int = 1,
-        n: int = 1,
         u: Callable[[float | np.ndarray], np.ndarray] | None = None
     ) -> None:
         self.m = m
-        self.n = n
         self.u = u
 
     def _u(self, t):
