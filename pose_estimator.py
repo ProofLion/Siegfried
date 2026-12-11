@@ -10,7 +10,6 @@
 from pathlib import Path
 import json
 import random
-import argparse
 
 import numpy as np
 import torch
@@ -33,7 +32,9 @@ def load_image(image_path, image_size=(120, 192)):
     height, width = image_size
     with Image.open(image_path) as source:
         image = source.convert("L").resize((width, height))
-        number_grid = np.asarray(image, dtype=np.float32) / MAX_PIXEL_VALUE
+        number_grid = (
+            np.asarray(image, dtype=np.float32) / MAX_PIXEL_VALUE
+        )  # shape (height, width)
     return torch.tensor(number_grid).reshape(
         1, 1, height, width
     )  # (batch, channels, height, width)
@@ -94,18 +95,13 @@ def evaluate(x, y, model_path=MODEL_PATH):
     ).mean().item()
 
 
-def split_fold(x, y, fold, k=20):
-    """Hold out block number fold of k consecutive blocks and return x_train, y_train, x_val, y_val."""
-    n = len(x)
-    start = n * fold // k
-    end = n * (fold + 1) // k
+class PerImageNorm(nn.Module):
+    """Give every image zero mean and unit spread, so brightness and contrast shifts matter less."""
 
-    x_val, y_val = x[start:end], y[start:end]
-
-    x_train = torch.cat([x[:start], x[end:]])
-    y_train = torch.cat([y[:start], y[end:]])
-
-    return x_train, y_train, x_val, y_val
+    def forward(self, x):
+        mean = x.mean(dim=(1, 2, 3), keepdim=True)
+        std = x.std(dim=(1, 2, 3), keepdim=True)
+        return (x - mean) / (std + 1e-5)
 
 
 class PoseCNN(nn.Module):
@@ -113,15 +109,19 @@ class PoseCNN(nn.Module):
 
     def __init__(
         self,
-        num_filters=16,
+        num_filters=32,
         filter_growth=2,
         num_blocks=3,
         kernel_size=3,
         pool_size=(4, 6),
         activation_func=nn.ReLU,
+        hidden_size=256,
+        normalize_input=True,
     ):
         super().__init__()
         layers = []
+        if normalize_input:
+            layers.append(PerImageNorm())  # first layer, so it also runs at test time
         in_channels = 1
         out_channels = num_filters
 
@@ -136,9 +136,13 @@ class PoseCNN(nn.Module):
             nn.AdaptiveAvgPool2d(pool_size)
         )  # average each feature map down to a pool size grid
         layers.append(nn.Flatten())  # flatten for the linear layer
-        layers.append(
-            nn.Linear(in_channels * pool_size[0] * pool_size[1], POSE_DIMS)
-        )  # calculate pose
+        flat_size = in_channels * pool_size[0] * pool_size[1]
+        if hidden_size is None:
+            layers.append(nn.Linear(flat_size, POSE_DIMS))  # the old head
+        else:
+            layers.append(nn.Linear(flat_size, hidden_size))
+            layers.append(activation_func())
+            layers.append(nn.Linear(hidden_size, POSE_DIMS))
 
         self.layers = nn.Sequential(*layers)
 
@@ -152,28 +156,44 @@ def position_loss(guess_pose, true_pose, loss_func=F.mse_loss):
     return loss_func(guess_pose[:, :3], true_pose[:, :3])
 
 
-def rotation_loss(guess_pose, true_pose, loss_func=F.mse_loss):
-    """Loss on the quaternion (the last 4 numbers of the pose)."""
+def rotation_loss(guess_pose, true_pose):
+    """Loss on the quaternion: 0 for the same rotation, larger for a bigger angle."""
     guess_q = F.normalize(guess_pose[:, 3:], dim=1)  # scale to length 1
     true_q = true_pose[:, 3:]
 
-    dot = (guess_q * true_q).sum(dim=1, keepdim=True)  # negative = opposite sign
-    guess_q = guess_q * torch.where(dot >= 0, 1.0, -1.0)  # flip to match
-
-    return loss_func(guess_q, true_q)
+    dot = (guess_q * true_q).sum(dim=1).abs()  # q and -q are the same rotation
+    return (1 - dot).mean()
 
 
 def total_pose_loss(
     guess_pose,
     true_pose,
     position_loss_func=F.mse_loss,
-    rotation_loss_func=F.mse_loss,
     rotation_weight=1.0,
 ):
     """Return position loss + rotation loss for poses of shape (batch, POSE_DIMS)."""
     position = position_loss(guess_pose, true_pose, position_loss_func)
-    rotation = rotation_loss(guess_pose, true_pose, rotation_loss_func)
+    rotation = rotation_loss(guess_pose, true_pose)
     return position + rotation_weight * rotation
+
+
+def augment_images(images):
+    """Randomly change brightness, contrast, blur and noise (the pose stays the same)."""
+    batch = images.size(0)
+    device = images.device
+
+    contrast = 0.6 + 0.8 * torch.rand(batch, 1, 1, 1, device=device)  # 0.6 to 1.4
+    brightness = 0.4 * (torch.rand(batch, 1, 1, 1, device=device) - 0.5)  # -0.2 to 0.2
+    images = (images - 0.5) * contrast + 0.5 + brightness
+
+    blurred = F.avg_pool2d(
+        images, kernel_size=3, stride=1, padding=1, count_include_pad=False
+    )  # 3x3 box blur
+    use_blur = torch.rand(batch, 1, 1, 1, device=device) < 0.5  # blur half the images
+    images = torch.where(use_blur, blurred, images)
+
+    images = images + 0.03 * torch.randn_like(images)  # sensor-like noise
+    return images.clamp(0.0, 1.0)
 
 
 def train_model(
@@ -185,16 +205,28 @@ def train_model(
     learning_rate=0.01,
     optimizer_class=torch.optim.Adam,
     rotation_weight=1.0,
+    augment=False,
 ):
     """Train the model in place and print the average loss each epoch."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print("Training on", device)
+    model.to(device)  # must happen before the optimizer is created
     train_dataset = TensorDataset(x_train, y_train)
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     optimizer = optimizer_class(model.parameters(), lr=learning_rate)
+    scheduler = torch.optim.lr_scheduler.MultiStepLR(
+        optimizer, milestones=[int(epochs * 0.75), int(epochs * 0.9)], gamma=0.1
+    )  # cut the learning rate 10x at 75% and 90% of training
 
     for epoch in range(epochs):
         total_loss = 0.0
         for images, true_poses in train_loader:
-            images = images.float()  # images may be stored as half to save memory
+            images = images.to(
+                device
+            ).float()  # move the batch to the GPU; half to float
+            true_poses = true_poses.to(device)
+            if augment:
+                images = augment_images(images)
             prediction = model(images)  # forward pass
             loss = total_pose_loss(
                 prediction, true_poses, rotation_weight=rotation_weight
@@ -205,20 +237,26 @@ def train_model(
             optimizer.step()  # update the weights
 
             total_loss += loss.item() * len(images)
+        scheduler.step()
         print(f"Epoch {epoch + 1}/{epochs} - loss: {total_loss / len(x_train):.4f}")
+    model.cpu()  # back to the CPU so the saved file loads on any machine
 
 
 def train_and_save(
     x,
     y,
     path=MODEL_PATH,
-    epochs=100,
-    learning_rate=0.01,
+    epochs=25,
+    learning_rate=0.001,
     rotation_weight=1.0,
     pool_size=(4, 6),
     image_size=(120, 192),
     seed=0,
     num_blocks=3,
+    hidden_size=256,
+    num_filters=32,
+    augment=True,
+    normalize_input=True,
 ):
     """Train one model on all the frames and save it for estimate_pose."""
     pos_mean = y[:, :3].mean(dim=0)
@@ -227,7 +265,13 @@ def train_and_save(
     y_scaled[:, :3] = (y[:, :3] - pos_mean) / pos_std
 
     torch.manual_seed(seed)
-    model = PoseCNN(pool_size=pool_size, num_blocks=num_blocks)
+    model = PoseCNN(
+        num_filters=num_filters,
+        pool_size=pool_size,
+        num_blocks=num_blocks,
+        hidden_size=hidden_size,
+        normalize_input=normalize_input,
+    )
     train_model(
         model,
         x,
@@ -235,12 +279,19 @@ def train_and_save(
         epochs=epochs,
         learning_rate=learning_rate,
         rotation_weight=rotation_weight,
+        augment=augment,
     )
 
     torch.save(
         {
             "weights": model.state_dict(),
-            "model_settings": {"pool_size": pool_size, "num_blocks": num_blocks},
+            "model_settings": {
+                "num_filters": num_filters,
+                "pool_size": pool_size,
+                "num_blocks": num_blocks,
+                "hidden_size": hidden_size,
+                "normalize_input": normalize_input,
+            },
             "image_size": image_size,
             "pos_mean": pos_mean,
             "pos_std": pos_std,
@@ -284,77 +335,6 @@ def predict_poses(model, images, pos_mean, pos_std, batch_size=16):
         return torch.cat([position, quaternion], dim=1)
 
 
-def run_fold(
-    fold,
-    x1,
-    y1,
-    x2,
-    y2,
-    k=20,
-    epochs=100,
-    learning_rate=0.01,
-    rotation_weight=1.0,
-    pool_size=(4, 6),
-    seed=0,
-    num_blocks=3,
-):
-    """Train on all but one block of each trajectory and return errors on the validation blocks."""
-    x1_train, y1_train, x1_val, y1_val = split_fold(x1, y1, fold, k)
-    x2_train, y2_train, x2_val, y2_val = split_fold(x2, y2, fold, k)
-
-    x_train = torch.cat([x1_train, x2_train])
-    y_train = torch.cat([y1_train, y2_train])
-    x_val = torch.cat([x1_val, x2_val])
-    y_val = torch.cat([y1_val, y2_val])
-
-    pos_mean = y_train[:, :3].mean(dim=0)
-    pos_std = y_train[:, :3].std(dim=0)
-    y_train_scaled = y_train.clone()
-    y_train_scaled[:, :3] = (y_train[:, :3] - pos_mean) / pos_std
-
-    torch.manual_seed(seed)
-    model = PoseCNN(
-        pool_size=pool_size, num_blocks=num_blocks
-    )  # fresh model every fold
-    train_model(
-        model,
-        x_train,
-        y_train_scaled,
-        epochs=epochs,
-        learning_rate=learning_rate,
-        rotation_weight=rotation_weight,
-    )
-
-    guess = predict_poses(model, x_val, pos_mean, pos_std)
-    baseline_pose = y_train.mean(dim=0, keepdim=True).repeat(len(y_val), 1)
-
-    return [
-        position_error_m(guess, y_val).mean().item(),
-        rotation_error_deg(guess, y_val).mean().item(),
-        position_error_m(baseline_pose, y_val).mean().item(),
-        rotation_error_deg(baseline_pose, y_val).mean().item(),
-    ]
-
-
-def cross_validate(x1, y1, x2, y2, k=20, **fold_settings):
-    """Run every fold, print the per-fold and average errors, and return the averages."""
-    results = []
-    for fold in range(k):
-        print(f"--- Fold {fold + 1}/{k} ---")
-        results.append(run_fold(fold, x1, y1, x2, y2, k, **fold_settings))
-
-    results = torch.tensor(results)  # shape (k, 4)
-    print("per fold [model pos m, model rot deg, baseline pos m, baseline rot deg]:")
-    print(results)
-
-    average = results.mean(dim=0)
-    print("model position error (m):", average[0].item())
-    print("model rotation error (deg):", average[1].item())
-    print("baseline position error (m):", average[2].item())
-    print("baseline rotation error (deg):", average[3].item())
-    return average
-
-
 def load_saved_model(model_path):
     """Return the trained model, plus the saved image size and position mean and standard deviation."""
     saved = torch.load(model_path, weights_only=True)
@@ -382,9 +362,9 @@ def estimate_pose(image_path, model_path=MODEL_PATH):
 
 
 if __name__ == "__main__":
-    x, y = load_speedplus("train", num_images=None)  # all 47,966 images
+    x, y = load_speedplus("train", num_images=None)  # all ~50k images
     x_val, y_val = load_speedplus("validation", num_images=1000)
-    train_and_save(x, y, epochs=25, learning_rate=0.001)  # saves pose_model.pt
+    train_and_save(x, y)  # saves pose_model.pt
 
     print("SPEED+ validation:", evaluate(x_val, y_val))
     for trajectory in ("roe1", "roe2"):  # SHIRT is test only

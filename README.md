@@ -61,8 +61,9 @@ uv run --no-sync python main.py --run compare --device cuda
 
 The current development environment uses CPU-only PyTorch, so `auto` selects
 CPU until that environment is replaced with a CUDA-enabled build. This device
-option accelerates inference from `main.py`; the separate CNN training code is
-unchanged and remains CPU-based in this project scope.
+option accelerates inference from `main.py`. The CNN training code in
+`pose_estimator.py` uses CUDA automatically when available and
+falls back to CPU otherwise.
 
 ## Results
 
@@ -97,16 +98,17 @@ portable process-memory readings are not estimated and are marked unavailable.
 end-to-end CNN/GDF cost, consider both fields along with the overall elapsed time.
 
 The team documents training the bundled `pose_model.pt` on SPEED+ synthetic images only.
-In our check on every tenth SHIRT frame, the CNN mean position errors were 0.56 m
-(ROE1 synthetic), 0.28 m (ROE1 lightbox), 1.03 m (ROE2 synthetic), and 1.93 m
+In our check on every tenth SHIRT frame, the CNN mean position errors were 0.71 m
+(ROE1 synthetic), 0.72 m (ROE1 lightbox), 0.54 m (ROE2 synthetic), and 0.83 m
 (ROE2 lightbox). Always predicting the SPEED+ training mean gives 1.51 m for ROE1
-and 1.34 m for ROE2. Mean CNN rotation errors span 98° to 132° across these settings.
+and 1.34 m for ROE2. Mean CNN rotation errors are 70°, 96°, 63°, and 96° in the same
+order, against roughly 126° for random guessing.
 
 ## CNN pose estimator
 
-`pose_estimator.py` holds the CNN (`PoseCNN`: three convolution blocks and a linear layer) and its training code. `estimate_pose(image_path)` returns `[x, y, z, qw, qx, qy, qz]` using the weights in `pose_model.pt`. Images are converted to grayscale, resized to 120x192, and scaled to 0 to 1.
+`pose_estimator.py` holds the CNN (`PoseCNN`: per-image input normalization, three convolution blocks with 32, 64, and 128 filters, average pooling to a 4x6 grid, a 256-unit hidden layer, and a linear output of 7 values, ~881k parameters) and its training code. `estimate_pose(image_path)` returns `[x, y, z, qw, qx, qy, qz]` using the weights in `pose_model.pt`. Images are converted to grayscale, resized to 120x192, and scaled to 0 to 1. The model then normalizes each image to zero mean and unit standard deviation.
 
-`pose_model.pt` is trained on the SPEED+ synthetic training set (47,966 images, 25 epochs) and tested on SHIRT, which it never sees during training.
+`pose_model.pt` is trained on the SPEED+ synthetic training set (47,966 images) for 25 epochs (Adam, learning rate 0.001 reduced 10x after epochs 18 and 22, batch size 16) with random brightness, contrast, blur, and noise augmentation. It is tested on SHIRT, which it never sees during training.
 
 To retrain it, download SPEED+ (https://purl.stanford.edu/wv398fc4383) into `speedplusv2/`. The dataset is not in the repo and is gitignored. Then run:
 
@@ -114,7 +116,7 @@ To retrain it, download SPEED+ (https://purl.stanford.edu/wv398fc4383) into `spe
 uv run python pose_estimator.py
 ```
 
-This takes several hours on a CPU. It saves `pose_model.pt`, then prints errors on 1,000 SPEED+ validation images and on SHIRT ROE1 and ROE2 (synthetic and lightbox).
+This takes about 10 to 15 minutes on an NVIDIA GPU or several hours on a CPU. It saves `pose_model.pt`, then prints errors on 1,000 SPEED+ validation images and on SHIRT ROE1 and ROE2 (synthetic and lightbox).
 
 ## Files and tests
 
