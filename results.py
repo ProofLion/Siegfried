@@ -12,7 +12,10 @@ import numpy as np
 
 from technical_report import build_technical_report
 
-BUNDLED_CHECKPOINT_SHA256 = "6c70eb5ea4ec821893bc8d439bc7323fc540546c0e010ae4a3c0e598ec221d26"
+DOCUMENTED_CHECKPOINTS = {
+    "6c70eb5ea4ec821893bc8d439bc7323fc540546c0e010ae4a3c0e598ec221d26": "earlier PoseCNN",
+    "d0e5540bad63500084d9a31d544ecae31a15c4c168703dcf3610aab1833194e8": "updated PoseCNN at 86b22a7f",
+}
 
 METHOD_LABELS = {
     "cnn": "CNN",
@@ -119,7 +122,14 @@ def _compare_forecast_errors(rows, task, error_column, unit):
     return comparisons
 
 
-def print_summary(summary, comparisons=None):
+def _method_labels(gdf_model, orientation=False):
+    labels = ORIENTATION_METHOD_LABELS if orientation else METHOD_LABELS
+    if gdf_model == "coupled":
+        return dict(labels, gdf=labels["gdf"].replace("GDF", "Coupled GDF"), cnn_gdf="CNN -> coupled GDF")
+    return labels
+
+
+def print_summary(summary, comparisons=None, gdf_model="scalar"):
     def number(value):
         return "N/A" if value is None else f"{value:.4f}"
 
@@ -128,13 +138,13 @@ def print_summary(summary, comparisons=None):
         if not selected:
             continue
         print(f"\n{task.replace('_', ' ').title()} (position: m; rotation: degrees)")
-        print(f"{'Method':<23} {'H(fr/s)':<11} {'Used/OK/Tried':<15} {'Pos mean':>10} {'Pos median':>11} {'Rot mean':>10}")
-        labels = ORIENTATION_METHOD_LABELS if task == "orientation_forecast" else METHOD_LABELS
+        print(f"{'Method':<30} {'H(fr/s)':<11} {'Used/OK/Tried':<15} {'Pos mean':>10} {'Pos median':>11} {'Rot mean':>10}")
+        labels = _method_labels(gdf_model, orientation=task == "orientation_forecast")
         for row in selected:
             counts = f"{row['included']}/{row['successful']}/{row['attempted']}"
             horizon = f"{row['horizon_frames']}/{row['horizon_seconds']:g}"
             label = labels[row["method"]]
-            print(f"{label:<23} {horizon:<11} {counts:<15} "
+            print(f"{label:<30} {horizon:<11} {counts:<15} "
                   f"{number(row['mean_position_error_m']):>10} "
                   f"{number(row['median_position_error_m']):>11} "
                   f"{number(row['mean_rotation_error_deg']):>10}")
@@ -144,11 +154,12 @@ def print_summary(summary, comparisons=None):
     ):
         print("Enable --forecast-orientation to evaluate future rotations.")
     if comparisons:
+        labels = _method_labels(gdf_model)
         print("\nPaired forecast comparisons (lower position error wins; same successful targets)")
         print(f"{'H(fr)':<7} {'Method A':<21} {'Method B':<21} "
               f"{'A win %':>8} {'B win %':>8} {'Tie %':>7} {'A-B %':>9} {'N':>5}")
         for row in comparisons:
-            label_a, label_b = METHOD_LABELS[row["method_a"]], METHOD_LABELS[row["method_b"]]
+            label_a, label_b = labels[row["method_a"]], labels[row["method_b"]]
             change = row["a_error_change_vs_b_percent"]
             change_text = "N/A" if change is None else f"{change:+.1f}%"
             print(f"{row['horizon_frames']:<7} {label_a:<21} {label_b:<21} "
@@ -180,6 +191,8 @@ def save_figures(folder, rows, summary, dt_seconds, settings):
     from matplotlib import pyplot as plt
 
     context = f"{settings['trajectory']} / {settings['domain']}"
+    gdf_model = settings.get("gdf_model", "scalar")
+    position_labels = _method_labels(gdf_model)
     current = [row for row in rows if row["task"] == "pose_estimation" and row["status"] == "ok"]
     if any(row["task"] == "pose_estimation" for row in rows):
         fig, axes = plt.subplots(2, 1, figsize=(8, 6), sharex=True, layout="constrained")
@@ -196,9 +209,9 @@ def save_figures(folder, rows, summary, dt_seconds, settings):
         plt.close(fig)
 
     for task, error_column, ylabel, filename, labels in (
-        ("forecast", "mean_position_error_m", "Mean position error (m)", "forecast_errors.png", METHOD_LABELS),
+        ("forecast", "mean_position_error_m", "Mean position error (m)", "forecast_errors.png", position_labels),
         ("orientation_forecast", "mean_rotation_error_deg", "Mean rotation error (degrees)",
-         "orientation_errors.png", ORIENTATION_METHOD_LABELS),
+         "orientation_errors.png", _method_labels(gdf_model, orientation=True)),
     ):
         future_summary = [row for row in summary if row["task"] == task]
         if not future_summary:
@@ -235,7 +248,7 @@ def save_figures(folder, rows, summary, dt_seconds, settings):
                 points = sorted((row for row in example if row["method"] == method),
                                 key=lambda row: row["horizon_seconds"])
                 axis.plot([row["horizon_seconds"] for row in points],
-                          [row[f"pred_{coordinate}"] for row in points], "o--", label=METHOD_LABELS[method])
+                          [row[f"pred_{coordinate}"] for row in points], "o--", label=position_labels[method])
             axis.set_ylabel(f"{coordinate} (m)")
         axes[0].legend(fontsize="small")
         fig.suptitle(f"Selected forecast targets — development diagnostics\n"
@@ -250,9 +263,10 @@ def save_figures(folder, rows, summary, dt_seconds, settings):
 def checkpoint_note(settings):
     if settings["run"] == "gdf":
         return "The forecast uses SHIRT label histories."
-    if settings.get("checkpoint_sha256") == BUNDLED_CHECKPOINT_SHA256:
+    model = DOCUMENTED_CHECKPOINTS.get(settings.get("checkpoint_sha256"))
+    if model:
         return (
-            "The team documents SPEED+ synthetic training for this bundled checkpoint. "
+            f"The team documents SPEED+ synthetic training for the {model} checkpoint. "
             "Its weight file does not store the training split."
         )
     return "This checkpoint has unverified training data. Interpret its results as development diagnostics."
@@ -287,7 +301,7 @@ def save_results(rows, settings, dt_seconds, timings=None, device="not_used",
         "result_type": "development_diagnostic",
         "note": checkpoint_note(settings),
         "gdf_orientation": (
-            "Local quaternion rotation vectors modeled with the scalar GDF."
+            f"Local quaternion rotation vectors modeled with the {settings.get('gdf_model', 'scalar')} GDF."
             if settings.get("forecast_orientation", False) else "disabled for this run"
         ),
         "comparison_policy": "Within each forecast task, metrics use common successful cases across its methods.",

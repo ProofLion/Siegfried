@@ -338,7 +338,11 @@ def predict_poses(model, images, pos_mean, pos_std, batch_size=16):
 def load_saved_model(model_path):
     """Return the trained model, plus the saved image size and position mean and standard deviation."""
     saved = torch.load(model_path, weights_only=True)
-    model = PoseCNN(**saved["model_settings"])
+    model_settings = saved["model_settings"]
+    if model_settings.keys() == {"pool_size", "num_blocks"}:
+        # Earlier checkpoints stored only these two settings and used the original head.
+        model_settings = dict(model_settings, num_filters=16, hidden_size=None, normalize_input=False)
+    model = PoseCNN(**model_settings)
     model.load_state_dict(saved["weights"])
     model.eval()
     return model, saved

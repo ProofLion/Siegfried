@@ -7,6 +7,9 @@ import numpy as np
 
 from grey_dynamic_filter import GDF
 from models.gm_mn import GM_MN
+from models.scalar_gm import ScalarGM11
+
+GDF_MIN_HISTORY = {"scalar": 3, "coupled": 5}
 
 
 def resolve_device(device):
@@ -30,26 +33,43 @@ def resolve_device(device):
 
 def predict_gdf(history, steps_ahead, dt_seconds):
     """Forecast x/y/z with three independent scalar GDFs, using frame steps."""
-    history = np.asarray(history, dtype=float)
-    if history.ndim != 2 or history.shape[1] != 3 or len(history) < 3:
-        raise ValueError("GDF needs at least three position observations, shape (N, 3).")
-    if not np.isfinite(history).all():
-        raise ValueError("GDF observations must be finite.")
+    history = _validate_history(history, "scalar")
 
-    # The current grey model accepts scalar sequences, not whole pose arrays.
     # Fresh instances prevent state from leaking between axes or windows.
     position = []
     with warnings.catch_warnings(), np.errstate(divide="raise", invalid="raise", over="raise"):
         warnings.simplefilter("error", RuntimeWarning)
         for axis in range(3):
-            model = GDF(GM_MN(1, 1), GM_MN(1, 1), window_size=len(history))
-            for value in history[:, axis]:
-                model.update(float(value))
-            position.append(float(model.predict(steps_ahead)))
+            model = GDF(ScalarGM11(), ScalarGM11(), window_size=len(history))
+            model.update(history[:, [axis]])
+            position.append(float(model.predict(steps_ahead, returns_cumsum=True)[0, 0]))
     position = np.array(position)
     if not np.isfinite(position).all():
         raise ValueError("GDF returned a nonfinite position.")
     return position
+
+
+def predict_coupled_gdf(history, steps_ahead, dt_seconds):
+    """Forecast one three-component state with the coupled integral-matching GDF."""
+    history = _validate_history(history, "coupled")
+    model = GDF(GM_MN(), GM_MN(), window_size=len(history))
+    model.update(history)
+    with warnings.catch_warnings(), np.errstate(divide="raise", invalid="raise", over="raise"):
+        warnings.simplefilter("error", RuntimeWarning)
+        prediction = np.asarray(model.predict(steps_ahead, returns_cumsum=False), dtype=float)
+    if prediction.shape != (1, 3) or not np.isfinite(prediction).all():
+        raise ValueError("Coupled GDF must return one finite three-component prediction.")
+    return prediction[0]
+
+
+def _validate_history(history, model):
+    history = np.asarray(history, dtype=float)
+    minimum = GDF_MIN_HISTORY[model]
+    if history.ndim != 2 or history.shape[1] != 3 or len(history) < minimum:
+        raise ValueError(f"{model.capitalize()} GDF needs at least {minimum} observations with shape (N, 3).")
+    if not np.isfinite(history).all():
+        raise ValueError("GDF observations must be finite.")
+    return history
 
 
 class CNNBatchEstimator:

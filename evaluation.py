@@ -7,7 +7,7 @@ import time
 import numpy as np
 
 import baseline
-from model_adapters import predict_gdf
+from model_adapters import GDF_MIN_HISTORY, predict_coupled_gdf, predict_gdf
 import orientation_forecast
 
 POSE_NAMES = ("x", "y", "z", "qw", "qx", "qy", "qz")
@@ -63,9 +63,16 @@ def select_origins(frame_count, settings):
         raise ValueError("run must be cnn, gdf, combined, or compare.")
     if settings["run"] == "cnn" and settings.get("forecast_orientation", False):
         raise ValueError("--forecast-orientation requires a gdf, combined, or compare run.")
+    gdf_model = settings.get("gdf_model", "scalar")
+    if gdf_model not in GDF_MIN_HISTORY:
+        raise ValueError("gdf-model must be scalar or coupled.")
+    if settings["run"] == "cnn" and gdf_model == "coupled":
+        raise ValueError("--gdf-model coupled requires a gdf, combined, or compare run.")
     if settings["mode"] not in ("direct", "recursive"):
         raise ValueError("mode must be direct or recursive.")
-    if settings["run"] != "cnn" and settings["history"] < 3:
+    if settings["run"] != "cnn" and settings["history"] < GDF_MIN_HISTORY[gdf_model]:
+        if gdf_model == "coupled":
+            raise ValueError("Coupled GDF requires a history of at least five frames.")
         raise ValueError("GDF requires a history of at least three frames.")
     if settings["run"] != "gdf" and settings.get("batch_size", 32) < 1:
         raise ValueError("batch-size must be positive.")
@@ -134,7 +141,7 @@ def mark_common_cases(rows):
             row["comparison_included"] = included
 
 
-def evaluate(frames, dt_seconds, settings, gdf_predict=predict_gdf, cnn_estimate=None,
+def evaluate(frames, dt_seconds, settings, gdf_predict=None, cnn_estimate=None,
              progress=None, timings=None):
     """Run selected tasks. Each model failure becomes a row, not a substituted prediction."""
     origins = select_origins(len(frames), settings)
@@ -143,6 +150,8 @@ def evaluate(frames, dt_seconds, settings, gdf_predict=predict_gdf, cnn_estimate
     run = settings["run"]
     if run != "gdf" and cnn_estimate is None:
         raise ValueError("This run needs a CNN estimator.")
+    if gdf_predict is None:
+        gdf_predict = predict_coupled_gdf if settings.get("gdf_model") == "coupled" else predict_gdf
     horizons = sorted(set(settings["horizons"]))
     rows, cache = [], {}
     timings = timings if timings is not None else {}

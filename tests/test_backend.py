@@ -66,22 +66,45 @@ def test_adapter_uses_independent_scalar_filters(monkeypatch):
     class ScalarFilter:
         def __init__(self, base, residual, window_size):
             assert window_size == 3
-            self.values = []
             instances.append(self)
 
         def update(self, value):
-            assert isinstance(value, float)
-            self.values.append(value)
+            assert value.shape == (3, 1)
+            self.values = value[:, 0]
 
-        def predict(self, steps_ahead):
-            return self.values[-1] + steps_ahead
+        def predict(self, steps_ahead, returns_cumsum):
+            assert returns_cumsum
+            return np.array([[self.values[-1] + steps_ahead]])
 
     monkeypatch.setattr(model_adapters, "GDF", ScalarFilter)
     history = np.array([[1, 10, 100], [2, 20, 200], [3, 30, 300]])
     np.testing.assert_allclose(model_adapters.predict_gdf(history, 2, 5), [5, 32, 302])
     model_adapters.predict_gdf(history, 1, 5)
     assert len(instances) == 6  # No state shared between coordinates or calls.
-    assert instances[0].values == [1, 2, 3]
+    np.testing.assert_array_equal(instances[0].values, [1, 2, 3])
+
+
+def test_coupled_adapter_passes_one_vector_history(monkeypatch):
+    history = np.arange(15, dtype=float).reshape(5, 3)
+    models = []
+
+    class MatrixFilter:
+        def __init__(self, base, residual, window_size):
+            assert window_size == 5
+            assert base is not residual
+            models.append(self)
+
+        def update(self, values):
+            np.testing.assert_array_equal(values, history)
+
+        def predict(self, steps_ahead, returns_cumsum):
+            assert steps_ahead == 2
+            assert not returns_cumsum
+            return np.array([[15.0, 16.0, 17.0]])
+
+    monkeypatch.setattr(model_adapters, "GDF", MatrixFilter)
+    np.testing.assert_array_equal(model_adapters.predict_coupled_gdf(history, 2, 5), [15, 16, 17])
+    assert len(models) == 1
 
 
 @pytest.mark.parametrize("mode", ["direct", "recursive"])
@@ -167,6 +190,15 @@ def test_cli_checks_bounds_before_loading_checkpoint(monkeypatch, frames):
     with pytest.raises(SystemExit) as error:
         main.main(["--run", "compare", "--samples", "100"])
     assert error.value.code == 2
+
+
+def test_cli_checks_coupled_history_before_loading_checkpoint(monkeypatch, frames, capsys):
+    monkeypatch.setattr(main, "load_trajectory", lambda *args: (frames, 5))
+    monkeypatch.setattr(main, "make_cnn_estimator", lambda *args: pytest.fail("Must check history first"))
+    with pytest.raises(SystemExit) as error:
+        main.main(["--run", "combined", "--gdf-model", "coupled", "--history", "4"])
+    assert error.value.code == 2
+    assert "at least five frames" in capsys.readouterr().err
 
 
 def test_missing_checkpoint_has_readable_error(tmp_path):

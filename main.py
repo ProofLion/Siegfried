@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parent
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", choices=["cnn", "gdf", "combined", "compare"], default="gdf")
+    parser.add_argument("--gdf-model", choices=["scalar", "coupled"], default="scalar",
+                        help="Grey forecast model for position and optional orientation")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "shirtv1")
     parser.add_argument("--trajectory", choices=["roe1", "roe2"], default="roe1")
     parser.add_argument("--domain", choices=["synthetic", "lightbox"], default="synthetic")
@@ -67,7 +69,9 @@ def main(argv=None):
 
         print(f"Development diagnostics: {settings['run']} / {settings['trajectory']} / {settings['domain']}")
         print(f"Timestep: {dt:g} s. Model files and checkpoint are used as-is; no training.")
-        print(f"CNN execution device: {device}. GDF uses CPU.")
+        print(f"CNN execution device: {device}.")
+        if settings["run"] != "cnn":
+            print(f"GDF execution device: CPU. GDF model: {settings['gdf_model']}.")
         if settings["forecast_orientation"]:
             print("Forecast orientation: local quaternion GDF, persistence, and angular velocity.")
         if settings["device"] == "auto" and estimator is not None and device == "cpu":
@@ -93,7 +97,7 @@ def main(argv=None):
             telemetry=telemetry, cnn_memory=cnn_memory, torch_info=torch_info,
             run_started=run_started, process_started=process_started,
         )
-        print_summary(summary, compare_forecasts(rows))
+        print_summary(summary, compare_forecasts(rows), gdf_model=settings["gdf_model"])
         failures = sum(row["status"] == "failed" for row in rows)
         print(f"\nRecorded failures: {failures}. Details are in predictions.csv.")
         print(f"Results: {folder} (including comparisons.csv and technical.json)")

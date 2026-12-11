@@ -5,7 +5,7 @@ from PIL import Image
 import pytest
 
 from model_adapters import predict_gdf
-from pose_estimator import load_image
+from pose_estimator import PoseCNN, load_image, load_saved_model
 
 
 @pytest.mark.parametrize("mode", ["RGB", "RGBA"])
@@ -29,3 +29,16 @@ def test_gdf_preserves_constant_positions(horizon):
     forecast = predict_gdf(history, horizon, 5)
 
     np.testing.assert_allclose(forecast, position, rtol=0, atol=1e-12)
+
+
+def test_loading_settings_from_earlier_pose_checkpoint_preserves_predictions():
+    import torch
+
+    settings = {"num_blocks": 1, "pool_size": (1, 1)}
+    original = PoseCNN(**settings, num_filters=16, hidden_size=None, normalize_input=False)
+    checkpoint = BytesIO()
+    torch.save({"weights": original.state_dict(), "model_settings": settings}, checkpoint)
+    checkpoint.seek(0)
+    loaded, _ = load_saved_model(checkpoint)
+    images = torch.ones((1, 1, 16, 16))
+    torch.testing.assert_close(loaded(images), original(images))

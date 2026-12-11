@@ -25,7 +25,7 @@ For a small customized run, or to see all options:
 
 ```powershell
 uv run python main.py --run compare --trajectory roe2 --domain lightbox --samples 5 --mode direct
-uv run python main.py --run compare --trajectory roe2 --domain lightbox --samples 5 --mode direct --forecast-orientation
+uv run python main.py --run compare --gdf-model coupled --trajectory roe2 --domain lightbox --samples 5 --mode direct --forecast-orientation
 uv run python main.py --help
 ```
 
@@ -35,12 +35,17 @@ frames are 5 seconds apart. Direct mode jumps to a target; recursive mode feeds
 one-step predictions back into the history. Stride spaces windows while each
 history keeps consecutive frames. `--start-index` is the first history's start.
 
+`--gdf-model scalar` (the default) fits each of the three coordinates
+independently and accepts histories of three or more frames. `--gdf-model coupled`
+fits all three coordinates together using an integral-matching Grey Model with
+ridge regularization and needs at least five frames.
+
 `--forecast-orientation` adds future rotation estimates to `gdf`, `combined`,
-and `compare`. It applies the scalar Grey Models to local rotation vectors
-centered on the last observed orientation. It compares against holding the
-last orientation and assuming constant angular velocity. A history or forecast
-that crosses the local rotation chart boundary is recorded as an angular
-failure. Position comparisons use their own successful targets.
+and `compare`. The selected filter forecasts local rotation vectors centered on
+the last observed orientation in a fit separate from position. Orientation
+baselines hold the last orientation or assume constant angular velocity.
+Histories and forecasts that leave the rotation chart produce angular failure
+rows. Position comparisons use their own successful targets.
 
 CNN inference accepts `--device auto|cpu|cuda` (default `auto`) and
 `--batch-size N` (default 32). `auto` selects CUDA only when the installed
@@ -73,7 +78,7 @@ Each run creates a folder under `outputs/` containing:
 - `comparisons.csv`: paired forecast win/tie rates and mean error deltas for each
   horizon, using common successful targets.
 - `predictions.csv`: individual predictions, true values, errors, and failures.
-- `run.json`: experiment settings, checkpoint SHA-256 and documented provenance when applicable.
+- `run.json`: experiment settings, selected GDF model, and checkpoint SHA-256 and provenance when applicable.
 - `technical.json`: analytical complexity estimates, selected device, run timings,
   CPU utilization, and supported memory/GPU telemetry.
 - PNG figures: CNN errors, forecast errors by horizon, and an example x/y/z forecast.
@@ -122,7 +127,7 @@ This takes about 10 to 15 minutes on an NVIDIA GPU or several hours on a CPU. It
 
 - `main.py`: commands and orchestration.
 - `evaluation.py`: metrics, forecast windows, and CNN estimate caching.
-- `model_adapters.py`: wrappers around the existing CNN and scalar x/y/z GDFs.
+- `model_adapters.py`: wrappers for the CNN and both GDF variants.
 - `results.py`: tables and exports.
 - `pose_estimator.py`, `grey_dynamic_filter.py`, `models/`: teammates' model code.
 

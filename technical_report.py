@@ -119,11 +119,11 @@ class NvidiaSmiSampler:
 def complexity_estimates(settings, cnn_images_requested):
     """Describe asymptotic work from the selected code path, not observed timings."""
     run = settings["run"]
+    coupled = settings.get("gdf_model") == "coupled"
     estimates = {
         "method": "Analytical estimate based on this runner's current algorithms.",
         "assumptions": [
             "CNN inference sums convolution work over fixed network layers.",
-            "GDF uses three scalar axes and a fixed two-parameter least-squares fit.",
             "L is the history length, W is the number of windows, and H is the forecast horizon.",
         ],
     }
@@ -148,20 +148,27 @@ def complexity_estimates(settings, cnn_images_requested):
         gdf_methods = 2 if run == "compare" else 1
         if settings["mode"] == "recursive":
             work = sum(horizons)
-            expression = "O(G * W * L * sum(horizons))"
+            horizon_work = "sum(horizons)"
         else:
             work = len(horizons)
-            expression = "O(G * W * L * number_of_horizons)"
+            horizon_work = "number_of_horizons"
+        fit_work = "L * d^3" if coupled else "L"
+        expression = f"O(G * W * {fit_work} * {horizon_work})"
+        model_note = (
+            "The d=3 model fits a ridge system and evaluates matrix exponentials for the residual history."
+            if coupled else "The filter fits three independent scalar axes with fixed two-parameter regressions."
+        )
         estimates["gdf_forecasts"] = {
             "complexity": expression,
             "inputs": {
                 "G_gdf_methods": gdf_methods,
                 "W_windows": window_count,
                 "L_history_frames": history_length,
+                "d_state_components": 3,
                 "horizons": horizons,
                 "forecast_steps_per_window_method": work,
             },
-            "note": "Each direct target refits once; recursive forecasts refit at every predicted step.",
+            "note": f"{model_note} Each direct target refits once. Recursive forecasts refit at every predicted step.",
         }
         if settings.get("forecast_orientation"):
             estimates["orientation_forecasts"] = {
@@ -169,7 +176,7 @@ def complexity_estimates(settings, cnn_images_requested):
                 "inputs": estimates["gdf_forecasts"]["inputs"],
                 "note": (
                     "Each orientation GDF call maps L quaternions into rotation vectors, "
-                    "fits three scalar models, and converts one forecast back to a quaternion. "
+                    "fits the selected filter, and converts one forecast back to a quaternion. "
                     "The angular velocity baseline also scans L observations per call."
                 ),
             }
